@@ -1,0 +1,494 @@
+#include "Terminal.h"
+
+#include <Arduino.h>
+
+#include "Log.h"
+#include "OfflinePolicy.h"
+#include "Protocol.h"
+#include "config.h"
+
+using wp::CardId;
+using wp::Outcome;
+using wp::TxnRecord;
+
+namespace {
+
+Terminal* gTerminal = nullptr;
+
+constexpr uint32_t kBadFrameGraceMs = 300;  // a good frame this soon means the read was fine
+constexpr uint32_t kReadyRefreshMs = 60000;  // keeps the RSSI figure current
+constexpr uint32_t kBootScreenMs = 10000;
+
+const wp::OfflineLimits kOfflineLimits{cfg::kOfflineMaxAgeS, cfg::kOfflineMaxPlays};
+
+// Signed difference: a `now` read before `last` was stamped counts as not
+// due, instead of wrapping to ~49 days.
+bool due(uint32_t now, uint32_t last, uint32_t interval) {
+  return static_cast<int32_t>(now - last) >= static_cast<int32_t>(interval);
+}
+
+uint32_t nextBackoff(uint32_t current) {
+  if (current == 0) return 2000;
+  return current >= cfg::kRetryBackoffMaxMs / 2 ? cfg::kRetryBackoffMaxMs : current * 2;
+}
+
+}  // namespace
+
+Terminal::Terminal()
+    : api_(clock_), gate_(wp::TapGate::Config{cfg::kPresenceGapMs, cfg::kTapCooldownMs}) {}
+
+void Terminal::begin() {
+  gTerminal = this;
+  // Coin lines low before anything else: they float until claimed.
+  wp::RideConfig pins = wp::defaultPulseSettings();
+  pulser_.attach(pins.pulsePin1, pins.pulsePin2);
+
+  hmi_.begin();
+  hmi_.showBoot(WP_WIFI_SSID, 0);
+
+  storeOk_ = store_.begin();
+  if (!storeOk_) LOGF("storage unavailable: plays cannot be recorded");
+  if (storeOk_ && store_.loadConfig(config_)) applyConfig(config_);
+  wp::Meta meta;
+  if (storeOk_ && store_.loadMeta(meta)) clock_.restore(meta.lastEpoch, millis());
+  if (haveConfig_) hmi_.showBoot(WP_WIFI_SSID, config_.itemId);
+
+  io_.begin();
+  reader_.begin();
+  if (!api_.begin()) LOGF("WP_DEVICE_KEY_HEX is not 64 hex characters");
+  net_.begin([]() { gTerminal->pulser_.abort(); });
+  lastPersistMs_ = millis();
+  LOGF("%s ready", cfg::kFirmwareVersion);
+}
+
+void Terminal::loop() {
+  handleReader(millis());
+  // Read the time again: a tap handled above may have blocked for seconds.
+  uint32_t now = millis();
+  if (state_ == State::Presenting) {
+    tickPresentation(now);
+    return;
+  }
+
+  // Idle.
+  if (badFramePending_ && due(now, badFrameMs_, kBadFrameGraceMs)) {
+    badFramePending_ = false;
+    Outcome o;
+    o.screens[0] = wp::tapAgainScreen();
+    o.screenCount = 1;
+    present(o, nullptr, 0);
+    return;
+  }
+  if (online_ && !net_.connected()) setOnline(false);
+  if (due(now, lastRedemptionPollMs_, cfg::kRedemptionPollMs)) {
+    lastRedemptionPollMs_ = now;
+    wp::RedemptionCounts counts;
+    if (io_.pollRedemption(counts)) {
+      onGameFinished(counts);
+      return;
+    }
+  }
+  if (readyDirty_ || due(now, lastReadyMs_, kReadyRefreshMs)) showReady();
+  net_.handleOta();
+  background(now);
+}
+
+// ---- taps ---------------------------------------------------------------
+
+void Terminal::handleReader(uint32_t now) {
+  auto event = reader_.poll();
+  if (event == wp::CardFrameParser::Event::BadFrame) {
+    if (state_ == State::Idle && !badFramePending_) {
+      badFramePending_ = true;
+      badFrameMs_ = now;
+    }
+    return;
+  }
+  if (event != wp::CardFrameParser::Event::Card) return;
+  badFramePending_ = false;  // the card read fine after all
+  CardId card = reader_.card();
+  if (gate_.onRead(card, now, state_ == State::Idle)) {
+    lastTapMs_ = now;
+    onTap(card);
+  }
+}
+
+void Terminal::onTap(const CardId& card) {
+  LOGF("tap %s", card.number);
+  presentScreen(wp::pleaseWaitScreen());
+  uint32_t removeAfterRide = 0;
+  Outcome outcome = authorize(card, removeAfterRide);
+  if (outcome.ride) lastRideCard_ = card;
+  present(outcome, &card, removeAfterRide);
+}
+
+Outcome Terminal::authorize(const CardId& card, uint32_t& removeAfterRideSeq) {
+  removeAfterRideSeq = 0;
+  if (!haveConfig_) return wp::planRideUnavailable();
+  if (!storeOk_ || !store_.canAppend()) return wp::planTransactionError();
+
+  TxnRecord record = newRecord(TxnRecord::Kind::Play);
+  record.card = card;
+  record.amountMinor = config_.priceMinor;
+
+  if (!online_) return settleOffline(record, false);
+
+  record.state = TxnRecord::State::Pending;
+  if (!store_.append(record)) return wp::planTransactionError();
+  Api::PlayReply reply;
+  Api::Reply r = api_.postPlay(record, false, cfg::kPlayTimeoutMs, reply);
+  noteReply(r);
+  switch (r) {
+    case Api::Reply::Ok:
+      return settleOnline(record, reply, removeAfterRideSeq);
+    case Api::Reply::Rejected:
+    case Api::Reply::Unauthorized:
+      // The server refused the request itself: nothing was charged.
+      store_.remove(record.seq);
+      return wp::planTransactionError();
+    case Api::Reply::Unknown:
+    default:
+      // The server may have charged the card or not. Decide offline; the
+      // record settles it later under the same transaction id.
+      return settleOffline(record, true);
+  }
+}
+
+Outcome Terminal::settleOnline(TxnRecord& record, const Api::PlayReply& reply,
+                               uint32_t& removeAfterRideSeq) {
+  cacheOnlineResult(record.card, reply);
+  if (wp::givesRide(reply.result.code)) {
+    // The server has the play. Mark it so a power cut during the ride does
+    // not void it at the next boot; drop it once the ride has been given.
+    record.state = TxnRecord::State::Committed;
+    record.synced = true;
+    if (!store_.update(record)) LOGF("journal update failed for %s", record.txnId);
+    removeAfterRideSeq = record.seq;
+  } else {
+    store_.remove(record.seq);
+  }
+  return wp::planPlay(reply.result, config_.settleMs);
+}
+
+Outcome Terminal::settleOffline(TxnRecord& record, bool recordWritten) {
+  wp::CardEntry entry;
+  bool known = store_.findCard(record.card, entry);
+  wp::OfflineDecision decision =
+      wp::decideOffline(known ? &entry : nullptr, config_.priceMinor, clock_.valid(),
+                        clock_.now(millis()), kOfflineLimits);
+  // A ride the server has paused or closed is not sold offline either.
+  if (decision == wp::OfflineDecision::Approve && config_.status != wp::RideConfig::kStatusReady) {
+    decision = wp::OfflineDecision::NotEligible;
+  }
+  LOGF("offline decision %u", static_cast<unsigned>(decision));
+
+  if (decision == wp::OfflineDecision::Approve) {
+    record.state = TxnRecord::State::Committed;
+    record.synced = false;
+    bool stored = recordWritten ? store_.update(record) : store_.append(record);
+    if (!stored) {
+      // No durable record, no ride. A Pending record left behind is voided
+      // by the sync.
+      return wp::planTransactionError();
+    }
+    wp::applyOfflinePlay(entry, config_.priceMinor);
+    if (!store_.putCard(entry)) LOGF("card cache write failed");
+    return wp::planOffline(decision, entry.availableMinor(), config_.redemptionInfo,
+                           config_.settleMs);
+  }
+  if (recordWritten) {
+    // No ride: the server must void anything it may have charged.
+    record.state = TxnRecord::State::Cancelled;
+    record.synced = false;
+    if (!store_.update(record)) LOGF("journal update failed; stays pending, voided later");
+  }
+  return wp::planOffline(decision, known ? entry.availableMinor() : 0, config_.redemptionInfo,
+                         config_.settleMs);
+}
+
+void Terminal::cacheOnlineResult(const CardId& card, const Api::PlayReply& reply) {
+  const wp::PlayResult& r = reply.result;
+  switch (r.code) {
+    case wp::PlayResult::Approved:
+    case wp::PlayResult::LowBalance: {
+      if (!reply.offlineEligible) {
+        store_.removeCard(card);
+        return;
+      }
+      wp::CardEntry entry;
+      if (!store_.findCard(card, entry)) entry.card = card;
+      entry.balanceMinor = r.balanceMinor;
+      entry.onlineEpoch = clock_.now(millis());
+      entry.offlinePlays = 0;
+      entry.offlineEligible = true;
+      if (!store_.putCard(entry)) LOGF("card cache write failed");
+      return;
+    }
+    case wp::PlayResult::AttemptsRemaining:  // plays, not money: never offline
+    case wp::PlayResult::CardDisabled:
+    case wp::PlayResult::InvalidCard:
+    case wp::PlayResult::AccountNotAvailable:
+      store_.removeCard(card);
+      return;
+    default:
+      return;  // about this ride, not the card
+  }
+}
+
+// An offline play the server has now accepted (or refused for good) no
+// longer counts against the card's cached balance.
+void Terminal::releasePending(const TxnRecord& record) {
+  wp::CardEntry entry;
+  if (!store_.findCard(record.card, entry)) return;
+  entry.pendingMinor -= record.amountMinor;
+  if (entry.pendingMinor < 0) entry.pendingMinor = 0;
+  store_.putCard(entry);
+}
+
+// ---- redemption ---------------------------------------------------------
+
+void Terminal::onGameFinished(const wp::RedemptionCounts& counts) {
+  LOGF("game over: board %ld dispensed %ld", static_cast<long>(counts.board),
+       static_cast<long>(counts.dispensed));
+  TxnRecord record = newRecord(TxnRecord::Kind::Redemption);
+  record.card = lastRideCard_;
+  record.board = counts.board;
+  record.dispensed = counts.dispensed;
+  record.etickets = counts.board > counts.dispensed ? counts.board - counts.dispensed : 0;
+  record.state = TxnRecord::State::Committed;
+  record.synced = false;
+  bool recorded = storeOk_ && store_.canAppend() && store_.append(record);
+
+  wp::RedemptionReply reply;
+  if (online_) {
+    Api::Reply r = api_.postRedemption(record, cfg::kPlayTimeoutMs, reply);
+    noteReply(r);
+    if (r == Api::Reply::Ok || r == Api::Reply::Rejected) {
+      if (recorded) store_.remove(record.seq);
+      if (r == Api::Reply::Rejected) LOGF("redemption %s refused by server", record.txnId);
+    }
+  }
+  wp::RedemptionPlan plan =
+      wp::planRedemption(counts, reply, recorded || reply.received,
+                         haveConfig_ ? config_.settleMs : wp::defaultPulseSettings().settleMs);
+  if (plan.outOfTicket != outOfTicket_) {
+    outOfTicket_ = plan.outOfTicket;
+    readyDirty_ = true;
+  }
+  // One game per paid play: a later game (a coin play, say) must not be
+  // credited to this card.
+  lastRideCard_ = CardId();
+  present(plan);
+}
+
+// ---- presentation -------------------------------------------------------
+
+void Terminal::presentScreen(const wp::Screen& screen) {
+  char rssi[8];
+  net_.rssiText(rssi, sizeof(rssi));
+  hmi_.showScreen(screen, rssi);
+}
+
+void Terminal::present(const Outcome& outcome, const CardId* card, uint32_t removeAfterRideSeq) {
+  show_ = Presentation();
+  for (uint8_t i = 0; i < outcome.screenCount && i < 2; ++i) show_.screens[i] = outcome.screens[i];
+  show_.count = outcome.screenCount;
+  show_.indicatorCmd = outcome.indicatorCmd;
+  show_.ride = outcome.ride;
+  show_.removeAfterRideSeq = removeAfterRideSeq;
+  show_.fromTap = card != nullptr;
+  if (card != nullptr) show_.card = *card;
+  state_ = State::Presenting;
+
+  uint32_t now = millis();
+  if (outcome.redemptionCmd != 0) io_.send(wp::i2c::kRedemptionAddr, outcome.redemptionCmd);
+  if (show_.count > 0) presentScreen(show_.screens[0]);
+  if (show_.indicatorCmd != 0) io_.send(wp::i2c::kIndicatorAddr, show_.indicatorCmd);
+  if (show_.ride) {
+    pulser_.start(config_.pulseMs, config_.pulses, now);
+    show_.pulsing = true;
+  }
+  show_.stepStartMs = millis();
+}
+
+void Terminal::present(const wp::RedemptionPlan& plan) {
+  show_ = Presentation();
+  for (uint8_t i = 0; i < plan.screenCount; ++i) show_.screens[i] = plan.screens[i];
+  show_.count = plan.screenCount;
+  state_ = State::Presenting;
+  if (show_.count > 0) presentScreen(show_.screens[0]);
+  show_.stepStartMs = millis();
+}
+
+void Terminal::tickPresentation(uint32_t now) {
+  if (show_.pulsing) {
+    if (pulser_.tick(now)) return;
+    show_.pulsing = false;
+    // The ride has been given: an online-approved record is done with.
+    if (show_.removeAfterRideSeq != 0) store_.remove(show_.removeAfterRideSeq);
+    show_.stepStartMs = now;  // the result screen's hold starts after the last pulse
+    return;
+  }
+  if (show_.index < show_.count && !due(now, show_.stepStartMs, show_.screens[show_.index].holdMs)) {
+    return;
+  }
+  ++show_.index;
+  if (show_.index < show_.count) {
+    presentScreen(show_.screens[show_.index]);
+    show_.stepStartMs = millis();
+    return;
+  }
+  finishPresentation(now);
+}
+
+void Terminal::finishPresentation(uint32_t now) {
+  if (show_.fromTap) gate_.onHandled(show_.card, now);
+  // Frames read while busy are stale: a card still in the field shows up
+  // again within the presence gap and is recognised as the same tap.
+  reader_.discard();
+  badFramePending_ = false;
+  state_ = State::Idle;
+  readyDirty_ = true;
+}
+
+// ---- background ---------------------------------------------------------
+
+void Terminal::background(uint32_t now) {
+  // Leave the terminal free right after a tap: the next player is often
+  // already waiting. (Measured from taps, not reads: a card left lying on
+  // the reader must not starve the sync.)
+  if (!due(now, lastTapMs_, cfg::kIdleQuietMs)) return;
+
+  if (storeOk_ && clock_.valid() && due(now, lastPersistMs_, cfg::kClockPersistMs)) {
+    lastPersistMs_ = now;
+    wp::Meta meta;
+    meta.lastEpoch = clock_.now(now);
+    store_.saveMeta(meta);
+  }
+  if (!net_.connected() || static_cast<int32_t>(now - nextBackgroundMs_) < 0) return;
+
+  // One call per pass, most urgent first. answered = the server replied.
+  bool answered;
+  if (needTime_ || due(now, lastContactMs_, cfg::kHealthIntervalMs)) {
+    Api::Reply r = api_.getTime(cfg::kBackgroundTimeoutMs);
+    noteReply(r);
+    if (r == Api::Reply::Ok) needTime_ = false;
+    answered = r == Api::Reply::Ok;
+  } else if (configDue_ || due(now, lastConfigMs_, cfg::kConfigIntervalMs)) {
+    answered = refreshConfig();
+  } else if (storeOk_ && online_ && store_.openCount() > 0) {
+    answered = syncOne();
+  } else {
+    return;
+  }
+  backoffMs_ = answered ? 0 : nextBackoff(backoffMs_);
+  nextBackgroundMs_ = millis() + (answered ? cfg::kSyncSpacingMs : backoffMs_);
+}
+
+// Sends the oldest journal record. Returns whether the server answered.
+bool Terminal::syncOne() {
+  TxnRecord record;
+  if (!store_.oldest(record)) return true;  // nothing left after all
+  Api::Reply r;
+  bool committedPlay = record.kind == TxnRecord::Kind::Play &&
+                       record.state == TxnRecord::State::Committed;
+  if (record.kind == TxnRecord::Kind::Redemption) {
+    wp::RedemptionReply ignored;
+    r = api_.postRedemption(record, cfg::kBackgroundTimeoutMs, ignored);
+  } else if (committedPlay) {
+    Api::PlayReply ignored;
+    r = api_.postPlay(record, true, cfg::kBackgroundTimeoutMs, ignored);
+  } else {
+    // Cancelled, or Pending left behind by a failed write: no ride was given.
+    r = api_.voidPlay(record, cfg::kBackgroundTimeoutMs);
+  }
+  noteReply(r);
+  if (r != Api::Reply::Ok && r != Api::Reply::Rejected) return false;
+  // Rejected is final (e.g. the id was already voided): retrying cannot
+  // change it, and a stuck record would hold up every one behind it.
+  if (r == Api::Reply::Rejected) LOGF("record %s refused by server; dropped", record.txnId);
+  if (store_.remove(record.seq) && committedPlay) releasePending(record);
+  return true;
+}
+
+bool Terminal::refreshConfig() {
+  wp::RideConfig fresh;
+  Api::Reply r = api_.getConfig(cfg::kBackgroundTimeoutMs, fresh);
+  noteReply(r);
+  if (r != Api::Reply::Ok && r != Api::Reply::Rejected) return false;
+  lastConfigMs_ = millis();
+  configDue_ = false;
+  if (r != Api::Reply::Ok) return true;  // invalid config: keep running the one we have
+
+  uint8_t a[wp::kRideConfigSize];
+  uint8_t b[wp::kRideConfigSize];
+  bool changed = !haveConfig_ ||
+                 wp::encodeRideConfig(fresh, a, sizeof(a)) !=
+                     wp::encodeRideConfig(config_, b, sizeof(b)) ||
+                 memcmp(a, b, sizeof(a)) != 0;
+  if (!changed) return true;
+  if (storeOk_ && !store_.saveConfig(fresh)) LOGF("config save failed");
+  applyConfig(fresh);
+  return true;
+}
+
+void Terminal::applyConfig(const wp::RideConfig& config) {
+  config_ = config;
+  haveConfig_ = true;
+  pulser_.attach(config_.pulsePin1, config_.pulsePin2);
+  readyDirty_ = true;
+}
+
+void Terminal::noteReply(Api::Reply reply) {
+  switch (reply) {
+    case Api::Reply::Ok:
+    case Api::Reply::Rejected:
+      lastContactMs_ = millis();
+      setOnline(true);
+      break;
+    case Api::Reply::Unauthorized:
+      // Most likely our clock drifted out of the server's window.
+      lastContactMs_ = millis();
+      needTime_ = true;
+      break;
+    case Api::Reply::Unknown:
+      setOnline(false);
+      break;
+  }
+}
+
+void Terminal::setOnline(bool online) {
+  if (online == online_) return;
+  online_ = online;
+  readyDirty_ = true;
+  LOGF("server %s", online ? "reachable" : "unreachable");
+}
+
+void Terminal::showReady() {
+  uint32_t now = millis();
+  // Give Wi-Fi a moment at boot before the "no server" banner replaces the
+  // boot page, as the original did while it connected.
+  if (!haveConfig_ && !net_.connected() && now < kBootScreenMs) return;
+  readyDirty_ = false;
+  lastReadyMs_ = now;
+  char rssi[8];
+  net_.rssiText(rssi, sizeof(rssi));
+  wp::ReadyScreen ready =
+      wp::planReady(haveConfig_ ? &config_ : nullptr, online_, net_.connected(), outOfTicket_);
+  hmi_.showReady(ready, rssi);
+}
+
+void Terminal::newTxnId(char out[TxnRecord::kIdLen + 1]) {
+  uint8_t random[16];
+  ESP.random(random, sizeof(random));
+  wp::formatUuidV4(out, random);
+}
+
+TxnRecord Terminal::newRecord(TxnRecord::Kind kind) {
+  TxnRecord record;
+  record.kind = kind;
+  newTxnId(record.txnId);
+  record.itemId = haveConfig_ ? config_.itemId : 0;
+  record.createdEpoch = clock_.valid() ? clock_.now(millis()) : 0;
+  return record;
+}

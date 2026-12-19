@@ -1,0 +1,499 @@
+// Host tests for lib/core: pio test -e native
+#include <string.h>
+#include <unity.h>
+
+#include "CardFrame.h"
+#include "Clock.h"
+#include "Codec.h"
+#include "OfflinePolicy.h"
+#include "Plans.h"
+#include "Protocol.h"
+#include "PulseTrain.h"
+#include "Records.h"
+#include "RideConfig.h"
+#include "TapGate.h"
+#include "Text.h"
+
+using namespace wp;
+
+void setUp() {}
+void tearDown() {}
+
+namespace {
+
+CardFrameParser::Event feedAll(CardFrameParser& p, const char* bytes, size_t n) {
+  CardFrameParser::Event last = CardFrameParser::Event::None;
+  for (size_t i = 0; i < n; ++i) {
+    CardFrameParser::Event e = p.feed(static_cast<uint8_t>(bytes[i]));
+    if (e != CardFrameParser::Event::None) last = e;
+  }
+  return last;
+}
+
+CardId card(const char* number) {
+  CardId c;
+  copyText(c.number, sizeof(c.number), number);
+  return c;
+}
+
+RideConfig validConfig() {
+  RideConfig c = defaultPulseSettings();
+  c.itemId = 1271;
+  c.status = RideConfig::kStatusReady;
+  copyText(c.gameName, sizeof(c.gameName), "Bumper Cars");
+  copyText(c.unit, sizeof(c.unit), "Rs.");
+  c.priceMinor = 15000;
+  return c;
+}
+
+}  // namespace
+
+// ---- card frames ---------------------------------------------------------
+
+void test_frame_valid_gives_legacy_number() {
+  CardFrameParser p;
+  const char frame[] = "\x02" "0F0016D8C3" "02" "\x03";
+  TEST_ASSERT_EQUAL(static_cast<int>(CardFrameParser::Event::Card),
+                    static_cast<int>(feedAll(p, frame, sizeof(frame) - 1)));
+  TEST_ASSERT_EQUAL_STRING("24870484849546856675113103", p.card().number);
+  TEST_ASSERT_EQUAL_UINT(CardId::kLen, strlen(p.card().number));
+}
+
+void test_frame_bad_checksum_rejected() {
+  CardFrameParser p;
+  const char frame[] = "\x02" "0F0016D8C3" "03" "\x03";
+  TEST_ASSERT_EQUAL(static_cast<int>(CardFrameParser::Event::BadFrame),
+                    static_cast<int>(feedAll(p, frame, sizeof(frame) - 1)));
+}
+
+void test_frame_lowercase_and_missing_etx_rejected() {
+  CardFrameParser p;
+  const char lower[] = "\x02" "0f0016d8c3" "02" "\x03";
+  TEST_ASSERT_EQUAL(static_cast<int>(CardFrameParser::Event::BadFrame),
+                    static_cast<int>(feedAll(p, lower, sizeof(lower) - 1)));
+  const char noEtx[] = "\x02" "0F0016D8C3" "02" "X";
+  TEST_ASSERT_EQUAL(static_cast<int>(CardFrameParser::Event::BadFrame),
+                    static_cast<int>(feedAll(p, noEtx, sizeof(noEtx) - 1)));
+}
+
+void test_frame_resyncs_on_stx_and_ignores_noise() {
+  CardFrameParser p;
+  // Noise, then a frame cut short by a new STX, then a full frame.
+  const char stream[] = "zz\x03" "\x02" "0F00" "\x02" "0F0016D8C3" "02" "\x03";
+  TEST_ASSERT_EQUAL(static_cast<int>(CardFrameParser::Event::Card),
+                    static_cast<int>(feedAll(p, stream, sizeof(stream) - 1)));
+  TEST_ASSERT_EQUAL_STRING("24870484849546856675113103", p.card().number);
+}
+
+// ---- tap gate --------------------------------------------------------------
+
+void test_tap_held_card_is_one_tap() {
+  TapGate g({600, 2500});
+  CardId a = card("A");
+  TEST_ASSERT_TRUE(g.onRead(a, 1000, true));
+  g.onHandled(a, 1000);
+  // The reader repeats the card while it stays on the reader.
+  for (uint32_t t = 1100; t < 9000; t += 100) TEST_ASSERT_FALSE(g.onRead(a, t, true));
+}
+
+void test_tap_retap_needs_removal_and_cooldown() {
+  TapGate g({600, 2500});
+  CardId a = card("A");
+  TEST_ASSERT_TRUE(g.onRead(a, 0, true));
+  g.onHandled(a, 500);
+  TEST_ASSERT_FALSE(g.onRead(a, 2000, true));  // removed and back, within cooldown
+  TEST_ASSERT_TRUE(g.onRead(a, 3700, true));   // removed again, after cooldown
+}
+
+void test_tap_other_card_immediately_and_busy_reads_dropped() {
+  TapGate g({600, 2500});
+  CardId a = card("A");
+  CardId b = card("B");
+  TEST_ASSERT_TRUE(g.onRead(a, 0, true));
+  TEST_ASSERT_FALSE(g.onRead(b, 100, false));  // busy: dropped, not queued
+  g.onHandled(a, 300);
+  TEST_ASSERT_FALSE(g.onRead(b, 400, true));   // b never left the field
+  TEST_ASSERT_TRUE(g.onRead(b, 1200, true));   // b presented again
+}
+
+// ---- offline policy --------------------------------------------------------
+
+void test_offline_decisions() {
+  OfflineLimits lim{24 * 3600, 3};
+  CardEntry e;
+  e.card = card("A");
+  e.balanceMinor = 30000;
+  e.onlineEpoch = 1000000;
+  e.offlineEligible = true;
+  const uint32_t now = 1000000 + 3600;
+
+  TEST_ASSERT_EQUAL(static_cast<int>(OfflineDecision::NoClock),
+                    static_cast<int>(decideOffline(&e, 15000, false, now, lim)));
+  TEST_ASSERT_EQUAL(static_cast<int>(OfflineDecision::UnknownCard),
+                    static_cast<int>(decideOffline(nullptr, 15000, true, now, lim)));
+  TEST_ASSERT_EQUAL(static_cast<int>(OfflineDecision::Approve),
+                    static_cast<int>(decideOffline(&e, 15000, true, now, lim)));
+  TEST_ASSERT_EQUAL(static_cast<int>(OfflineDecision::Stale),
+                    static_cast<int>(decideOffline(&e, 15000, true, now + 24 * 3600, lim)));
+
+  applyOfflinePlay(e, 15000);
+  TEST_ASSERT_EQUAL_INT32(15000, e.availableMinor());
+  applyOfflinePlay(e, 15000);
+  TEST_ASSERT_EQUAL(static_cast<int>(OfflineDecision::LowBalance),
+                    static_cast<int>(decideOffline(&e, 15000, true, now, lim)));
+
+  e.pendingMinor = 0;
+  e.offlinePlays = 3;
+  TEST_ASSERT_EQUAL(static_cast<int>(OfflineDecision::PlayLimit),
+                    static_cast<int>(decideOffline(&e, 15000, true, now, lim)));
+  e.offlineEligible = false;
+  TEST_ASSERT_EQUAL(static_cast<int>(OfflineDecision::NotEligible),
+                    static_cast<int>(decideOffline(&e, 15000, true, now, lim)));
+}
+
+void test_offline_clock_behind_entry_counts_as_fresh() {
+  OfflineLimits lim{24 * 3600, 3};
+  CardEntry e;
+  e.balanceMinor = 100;
+  e.onlineEpoch = 5000;
+  e.offlineEligible = true;
+  TEST_ASSERT_EQUAL(static_cast<int>(OfflineDecision::Approve),
+                    static_cast<int>(decideOffline(&e, 100, true, 4000, lim)));
+}
+
+// ---- records ---------------------------------------------------------------
+
+void test_txn_roundtrip_and_crc() {
+  TxnRecord r;
+  r.seq = 0x12345;
+  r.kind = TxnRecord::Kind::Play;
+  r.state = TxnRecord::State::Committed;
+  r.synced = true;
+  copyText(r.txnId, sizeof(r.txnId), "0f8fad5b-d9cb-469f-a165-70867728950e");
+  r.card = card("24870484849546856675113103");
+  r.itemId = 1271;
+  r.amountMinor = 15000;
+  r.createdEpoch = 1765800000;
+  uint8_t buf[kTxnRecordSize];
+  TEST_ASSERT_EQUAL_UINT(kTxnRecordSize, encodeTxn(r, buf, sizeof(buf)));
+  TxnRecord out;
+  TEST_ASSERT_TRUE(decodeTxn(buf, sizeof(buf), out));
+  TEST_ASSERT_EQUAL_UINT32(r.seq, out.seq);
+  TEST_ASSERT_TRUE(out.state == TxnRecord::State::Committed);
+  TEST_ASSERT_TRUE(out.synced);
+  TEST_ASSERT_EQUAL_STRING(r.txnId, out.txnId);
+  TEST_ASSERT_EQUAL_STRING(r.card.number, out.card.number);
+  TEST_ASSERT_EQUAL_INT32(15000, out.amountMinor);
+
+  buf[40] ^= 0x01;  // one flipped bit
+  TEST_ASSERT_FALSE(decodeTxn(buf, sizeof(buf), out));
+  uint8_t zeros[kTxnRecordSize] = {};
+  TEST_ASSERT_FALSE(decodeTxn(zeros, sizeof(zeros), out));  // empty slot
+  TEST_ASSERT_EQUAL_UINT(0, encodeTxn(r, buf, kTxnRecordSize - 1));  // too small
+}
+
+void test_card_and_meta_roundtrip() {
+  CardEntry e;
+  e.card = card("24870484849546856675113103");
+  e.balanceMinor = -500;
+  e.pendingMinor = 15000;
+  e.onlineEpoch = 1765800000;
+  e.offlinePlays = 2;
+  e.offlineEligible = true;
+  uint8_t buf[kCardEntrySize];
+  TEST_ASSERT_EQUAL_UINT(kCardEntrySize, encodeCard(e, buf, sizeof(buf)));
+  CardEntry out;
+  TEST_ASSERT_TRUE(decodeCard(buf, sizeof(buf), out));
+  TEST_ASSERT_EQUAL_INT32(-500, out.balanceMinor);
+  TEST_ASSERT_EQUAL_INT32(15000, out.pendingMinor);
+  TEST_ASSERT_EQUAL_UINT8(2, out.offlinePlays);
+  TEST_ASSERT_TRUE(out.offlineEligible);
+  TEST_ASSERT_TRUE(out.card == e.card);
+
+  Meta m;
+  m.lastEpoch = 1765800123;
+  uint8_t mb[kMetaSize];
+  TEST_ASSERT_EQUAL_UINT(kMetaSize, encodeMeta(m, mb, sizeof(mb)));
+  Meta mo;
+  TEST_ASSERT_TRUE(decodeMeta(mb, sizeof(mb), mo));
+  TEST_ASSERT_EQUAL_UINT32(1765800123, mo.lastEpoch);
+}
+
+void test_crc32_known_value() {
+  const char* s = "123456789";
+  TEST_ASSERT_EQUAL_HEX32(0xCBF43926, crc32(reinterpret_cast<const uint8_t*>(s), 9));
+}
+
+// ---- ride config -----------------------------------------------------------
+
+void test_ride_config_validation() {
+  const char* why = nullptr;
+  RideConfig c = validConfig();
+  TEST_ASSERT_TRUE(validateRideConfig(c, &why));
+
+  RideConfig bad = c;
+  bad.pulsePin1 = 2;  // the card reader's pin
+  TEST_ASSERT_FALSE(validateRideConfig(bad, &why));
+  TEST_ASSERT_EQUAL_STRING("pulse_pin_1", why);
+  bad = c;
+  bad.pulsePin2 = bad.pulsePin1;
+  TEST_ASSERT_FALSE(validateRideConfig(bad, &why));
+  bad = c;
+  bad.pulseMs = 5;
+  TEST_ASSERT_FALSE(validateRideConfig(bad, &why));
+  bad = c;
+  bad.pulses = 0;
+  TEST_ASSERT_FALSE(validateRideConfig(bad, &why));
+  bad = c;
+  bad.pulsePin2 = kNoPin;  // a single coin line is allowed
+  TEST_ASSERT_TRUE(validateRideConfig(bad, &why));
+}
+
+void test_ride_config_roundtrip() {
+  RideConfig c = validConfig();
+  c.redemptionInfo = kRedemptionTicketRide;
+  uint8_t buf[kRideConfigSize];
+  TEST_ASSERT_EQUAL_UINT(kRideConfigSize, encodeRideConfig(c, buf, sizeof(buf)));
+  RideConfig out;
+  TEST_ASSERT_TRUE(decodeRideConfig(buf, sizeof(buf), out));
+  TEST_ASSERT_EQUAL_STRING("Bumper Cars", out.gameName);
+  TEST_ASSERT_EQUAL_INT32(15000, out.priceMinor);
+  TEST_ASSERT_EQUAL_UINT16(kRedemptionTicketRide, out.redemptionInfo);
+  TEST_ASSERT_EQUAL_UINT8(14, out.pulsePin1);
+}
+
+// ---- pulse train -----------------------------------------------------------
+
+void test_pulse_sequence_two_pins() {
+  PulseTrain t;
+  t.start(14, 12, 200, 1, 0);
+  TEST_ASSERT_EQUAL_UINT8(14, t.highPin());
+  TEST_ASSERT_TRUE(t.tick(199));
+  TEST_ASSERT_EQUAL_UINT8(14, t.highPin());
+  TEST_ASSERT_TRUE(t.tick(200));
+  TEST_ASSERT_EQUAL_UINT8(kNoPin, t.highPin());
+  TEST_ASSERT_TRUE(t.tick(400));
+  TEST_ASSERT_EQUAL_UINT8(12, t.highPin());
+  TEST_ASSERT_TRUE(t.tick(600));
+  TEST_ASSERT_EQUAL_UINT8(kNoPin, t.highPin());
+  TEST_ASSERT_FALSE(t.tick(800));
+  TEST_ASSERT_EQUAL_UINT8(kNoPin, t.highPin());
+}
+
+void test_pulse_stall_stretches_never_skips() {
+  PulseTrain t;
+  t.start(14, kNoPin, 100, 2, 0);
+  int highPhases = 0;
+  uint8_t last = kNoPin;
+  // A 5 s stall in the middle: every pulse must still appear in full.
+  uint32_t times[] = {0, 50, 100, 5100, 5150, 5200, 5300, 5400, 5500};
+  for (uint32_t now : times) {
+    t.tick(now);
+    uint8_t high = t.highPin();
+    if (high == 14 && last != 14) ++highPhases;
+    last = high;
+  }
+  TEST_ASSERT_EQUAL_INT(2, highPhases);
+  TEST_ASSERT_FALSE(t.running());
+}
+
+void test_pulse_stale_now_does_not_cut_first_pulse() {
+  PulseTrain t;
+  t.start(14, 12, 200, 1, 10000);
+  TEST_ASSERT_TRUE(t.tick(6000));  // a `now` read before the train started
+  TEST_ASSERT_EQUAL_UINT8(14, t.highPin());
+  TEST_ASSERT_TRUE(t.tick(10199));
+  TEST_ASSERT_EQUAL_UINT8(14, t.highPin());
+}
+
+// ---- clock -----------------------------------------------------------------
+
+void test_clock_sync_restore_and_wrap() {
+  Clock c;
+  TEST_ASSERT_FALSE(c.valid());
+  TEST_ASSERT_EQUAL_UINT32(0, c.now(0));
+  c.restore(1000, 0);
+  TEST_ASSERT_TRUE(c.valid());
+  TEST_ASSERT_FALSE(c.synced());
+  TEST_ASSERT_EQUAL_UINT32(1005, c.now(5000));
+  c.sync(2000, 0xFFFFF000u);  // just before millis() wraps
+  TEST_ASSERT_EQUAL_UINT32(2010, c.now(0xFFFFF000u + 10000u));  // wrapped
+  c.restore(1, 0);  // a stale estimate never overrides the server's time
+  TEST_ASSERT_EQUAL_UINT32(2010, c.now(0xFFFFF000u + 10000u));
+  c.sync(3000, 50000);
+  TEST_ASSERT_EQUAL_UINT32(3000, c.now(40000));  // stale `now`: no jump forward
+  TEST_ASSERT_EQUAL_UINT32(3001, c.now(51000));
+}
+
+// ---- plans -----------------------------------------------------------------
+
+void test_plan_approved() {
+  PlayResult r;
+  r.code = PlayResult::Approved;
+  r.balanceMinor = 12599;
+  Outcome o = planPlay(r, 3000);
+  TEST_ASSERT_TRUE(o.ride);
+  TEST_ASSERT_EQUAL_HEX8(i2c::kRedemptionNoTickets, o.redemptionCmd);
+  TEST_ASSERT_EQUAL_HEX8(i2c::kIndicatorOk, o.indicatorCmd);
+  TEST_ASSERT_EQUAL_UINT8(1, o.screenCount);
+  TEST_ASSERT_TRUE(o.screens[0].page == Page::Balance);
+  TEST_ASSERT_EQUAL_STRING("Card Balance", o.screens[0].line1);
+  TEST_ASSERT_EQUAL_STRING("Rs. 125", o.screens[0].line2);
+  TEST_ASSERT_EQUAL_UINT16(3000, o.screens[0].holdMs);
+
+  r.redemptionInfo = kRedemptionTicketRide;
+  TEST_ASSERT_EQUAL_HEX8(0, planPlay(r, 3000).redemptionCmd);  // module stays armed
+  r.promo = true;
+  TEST_ASSERT_EQUAL_HEX8(i2c::kRedemptionPromo, planPlay(r, 3000).redemptionCmd);
+}
+
+void test_plan_errors_and_low_balance() {
+  PlayResult r;
+  r.code = PlayResult::CardDisabled;
+  Outcome o = planPlay(r, 3000);
+  TEST_ASSERT_FALSE(o.ride);
+  TEST_ASSERT_EQUAL_HEX8(0, o.redemptionCmd);
+  TEST_ASSERT_EQUAL_HEX8(i2c::kIndicatorError, o.indicatorCmd);
+  TEST_ASSERT_EQUAL_STRING("Card Disabled", o.screens[0].line1);
+  TEST_ASSERT_EQUAL_STRING("Contact", o.screens[0].line2);
+  TEST_ASSERT_EQUAL_STRING("Admin", o.screens[0].line3);
+
+  r.code = PlayResult::InvalidCard;
+  o = planPlay(r, 3000);
+  TEST_ASSERT_EQUAL_HEX8(i2c::kRedemptionNoTickets, o.redemptionCmd);
+  TEST_ASSERT_EQUAL_STRING("Integrado", o.screens[0].line3);
+
+  r.code = PlayResult::LowBalance;
+  r.balanceMinor = 5000;
+  o = planPlay(r, 3000);
+  TEST_ASSERT_EQUAL_UINT8(2, o.screenCount);
+  TEST_ASSERT_EQUAL_STRING("Low Balance", o.screens[0].line1);
+  TEST_ASSERT_EQUAL_UINT16(2000, o.screens[0].holdMs);
+  TEST_ASSERT_EQUAL_STRING("Rs. 50", o.screens[1].line3);
+
+  r.code = 42;  // unknown to this firmware
+  o = planPlay(r, 3000);
+  TEST_ASSERT_FALSE(o.ride);
+  TEST_ASSERT_EQUAL_STRING("Transaction Error", o.screens[0].line1);
+}
+
+void test_plan_attempts_and_offline() {
+  PlayResult r;
+  r.code = PlayResult::AttemptsRemaining;
+  r.attempts = 4;
+  Outcome o = planPlay(r, 3000);
+  TEST_ASSERT_TRUE(o.ride);
+  TEST_ASSERT_EQUAL_STRING("Attempts Remaining", o.screens[0].line1);
+  TEST_ASSERT_EQUAL_STRING("4", o.screens[0].line2);
+
+  o = planOffline(OfflineDecision::Approve, 7000, 0, 3000);
+  TEST_ASSERT_TRUE(o.ride);
+  TEST_ASSERT_EQUAL_STRING("Rs. 70", o.screens[0].line2);
+  o = planOffline(OfflineDecision::UnknownCard, 0, 0, 3000);
+  TEST_ASSERT_FALSE(o.ride);
+  TEST_ASSERT_EQUAL_STRING("Network Issue", o.screens[0].line1);
+}
+
+void test_plan_redemption_branches() {
+  RedemptionReply none;
+  RedemptionPlan p = planRedemption({10, 10}, none, true, 3000);
+  TEST_ASSERT_EQUAL_UINT8(1, p.screenCount);
+  TEST_ASSERT_EQUAL_STRING("Ticket Win", p.screens[0].line1);
+  TEST_ASSERT_EQUAL_STRING("10", p.screens[0].line2);
+  TEST_ASSERT_FALSE(p.outOfTicket);
+
+  RedemptionReply reply;
+  reply.received = true;
+  reply.eticketsCount = 3;
+  reply.ticketBalance = 120;
+  p = planRedemption({10, 7}, reply, true, 3000);
+  TEST_ASSERT_TRUE(p.outOfTicket);
+  TEST_ASSERT_EQUAL_UINT8(4, p.screenCount);
+  TEST_ASSERT_EQUAL_STRING("Ticket END", p.screens[0].line1);
+  TEST_ASSERT_EQUAL_STRING("7", p.screens[1].line2);
+  TEST_ASSERT_EQUAL_STRING("E-Ticket Win", p.screens[2].line1);
+  TEST_ASSERT_EQUAL_STRING("120", p.screens[3].line2);
+
+  p = planRedemption({10, 0}, none, false, 3000);
+  TEST_ASSERT_TRUE(p.outOfTicket);
+  TEST_ASSERT_EQUAL_STRING("Ticket Trans. Error", p.screens[0].line1);
+  TEST_ASSERT_EQUAL_STRING("Out Of Ticket", p.screens[1].line1);
+}
+
+void test_plan_ready_screen() {
+  RideConfig c = validConfig();
+  ReadyScreen r = planReady(&c, true, true, false);
+  TEST_ASSERT_FALSE(r.unavailable);
+  TEST_ASSERT_EQUAL_STRING("150", r.price);
+  TEST_ASSERT_EQUAL_STRING("", r.status);
+  TEST_ASSERT_EQUAL_STRING("Offline", planReady(&c, false, true, false).status);
+  TEST_ASSERT_EQUAL_STRING("Out Of Ticket", planReady(&c, false, true, true).status);
+  c.status = RideConfig::kStatusWait;
+  TEST_ASSERT_EQUAL_STRING("Wait!", planReady(&c, true, true, false).price);
+  c.status = 7;
+  TEST_ASSERT_TRUE(planReady(&c, true, true, false).unavailable);
+  TEST_ASSERT_EQUAL_STRING("Network Issue", planReady(nullptr, false, false, false).gameName);
+}
+
+// ---- protocol --------------------------------------------------------------
+
+void test_strings_to_sign() {
+  char out[256];
+  size_t n = requestStringToSign(out, sizeof(out), "POST", "/v1/plays", 1765800000,
+                                 "00112233445566778899aabbccddeeff", "abc");
+  TEST_ASSERT_EQUAL_STRING("POST\n/v1/plays\n1765800000\n00112233445566778899aabbccddeeff\nabc",
+                           out);
+  TEST_ASSERT_EQUAL_UINT(strlen(out), n);
+  responseStringToSign(out, sizeof(out), "sig", 200, "def");
+  TEST_ASSERT_EQUAL_STRING("RESP\nsig\n200\ndef", out);
+  TEST_ASSERT_EQUAL_UINT(0, requestStringToSign(out, 8, "POST", "/v1/plays", 1, "n", "h"));
+}
+
+void test_uuid_and_compare() {
+  uint8_t ff[16];
+  memset(ff, 0xFF, sizeof(ff));
+  char id[37];
+  formatUuidV4(id, ff);
+  TEST_ASSERT_EQUAL_STRING("ffffffff-ffff-4fff-bfff-ffffffffffff", id);
+  TEST_ASSERT_TRUE(constantTimeEqual("abcd", "abcd", 4));
+  TEST_ASSERT_FALSE(constantTimeEqual("abcd", "abce", 4));
+}
+
+void test_money_formatting() {
+  char out[16];
+  formatMoney(out, sizeof(out), "Rs. ", 1299);
+  TEST_ASSERT_EQUAL_STRING("Rs. 12", out);  // truncated, as the original showed it
+  formatWholeUnits(out, sizeof(out), -150);
+  TEST_ASSERT_EQUAL_STRING("-1", out);
+}
+
+int main(int, char**) {
+  UNITY_BEGIN();
+  RUN_TEST(test_frame_valid_gives_legacy_number);
+  RUN_TEST(test_frame_bad_checksum_rejected);
+  RUN_TEST(test_frame_lowercase_and_missing_etx_rejected);
+  RUN_TEST(test_frame_resyncs_on_stx_and_ignores_noise);
+  RUN_TEST(test_tap_held_card_is_one_tap);
+  RUN_TEST(test_tap_retap_needs_removal_and_cooldown);
+  RUN_TEST(test_tap_other_card_immediately_and_busy_reads_dropped);
+  RUN_TEST(test_offline_decisions);
+  RUN_TEST(test_offline_clock_behind_entry_counts_as_fresh);
+  RUN_TEST(test_txn_roundtrip_and_crc);
+  RUN_TEST(test_card_and_meta_roundtrip);
+  RUN_TEST(test_crc32_known_value);
+  RUN_TEST(test_ride_config_validation);
+  RUN_TEST(test_ride_config_roundtrip);
+  RUN_TEST(test_pulse_sequence_two_pins);
+  RUN_TEST(test_pulse_stall_stretches_never_skips);
+  RUN_TEST(test_pulse_stale_now_does_not_cut_first_pulse);
+  RUN_TEST(test_clock_sync_restore_and_wrap);
+  RUN_TEST(test_plan_approved);
+  RUN_TEST(test_plan_errors_and_low_balance);
+  RUN_TEST(test_plan_attempts_and_offline);
+  RUN_TEST(test_plan_redemption_branches);
+  RUN_TEST(test_plan_ready_screen);
+  RUN_TEST(test_strings_to_sign);
+  RUN_TEST(test_uuid_and_compare);
+  RUN_TEST(test_money_formatting);
+  return UNITY_END();
+}

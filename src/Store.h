@@ -1,0 +1,49 @@
+#pragma once
+#include <stdint.h>
+
+#include "Records.h"
+#include "RideConfig.h"
+
+// Everything kept on flash (LittleFS), with the layout chosen for how
+// LittleFS behaves on this chip: a file write is atomic once the file is
+// closed (the old content survives a power cut until then), and every file
+// costs at least one 8 KB block. Records are therefore grouped, 16 to a
+// file, and each change rewrites one small file:
+//
+//   /config         ride config
+//   /meta           clock estimate
+//   /j/<group>      journal: 16 TxnRecord slots, slot = seq % 16
+//   /c/<bucket>     card cache: 16 buckets of 16 CardEntry slots
+//
+// Every slot carries its own CRC; a damaged slot reads as empty.
+class Store {
+ public:
+  // Mounts (formatting only if mounting fails) and indexes the journal.
+  bool begin();
+
+  bool loadConfig(wp::RideConfig& out);
+  bool saveConfig(const wp::RideConfig& config);
+  bool loadMeta(wp::Meta& out);
+  bool saveMeta(const wp::Meta& meta);
+
+  bool findCard(const wp::CardId& card, wp::CardEntry& out);
+  // Inserts or replaces; a full bucket drops its least recently confirmed card.
+  bool putCard(const wp::CardEntry& entry);
+  bool removeCard(const wp::CardId& card);
+
+  // Whether a new record can be written (journal cap and free space).
+  bool canAppend();
+  // Assigns record.seq and writes it.
+  bool append(wp::TxnRecord& record);
+  bool update(const wp::TxnRecord& record);
+  bool remove(uint32_t seq);
+  // The oldest record still in the journal.
+  bool oldest(wp::TxnRecord& out);
+  uint16_t openCount() const { return openCount_; }
+
+ private:
+  bool scanJournal();
+
+  uint32_t nextSeq_ = 1;
+  uint16_t openCount_ = 0;
+};
