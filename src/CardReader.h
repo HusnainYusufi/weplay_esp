@@ -3,7 +3,7 @@
 
 #include "CardFrame.h"
 
-// The 125 kHz reader on GPIO2 (receive only).
+// The 125 kHz reader on GPIO2 (receive only; GPIO0 held high as its TX).
 class CardReader {
  public:
   void begin();

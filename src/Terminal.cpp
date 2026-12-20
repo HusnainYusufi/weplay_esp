@@ -44,19 +44,22 @@ void Terminal::begin() {
   pulser_.attach(pins.pulsePin1, pins.pulsePin2);
 
   hmi_.begin();
-  hmi_.showBoot(WP_WIFI_SSID, 0);
+  hmi_.showBrand(cfg::kBrandName, cfg::kBrandUrl);
+  const uint32_t brandShownMs = millis();
 
   storeOk_ = store_.begin();
   if (!storeOk_) LOGF("storage unavailable: plays cannot be recorded");
   if (storeOk_ && store_.loadConfig(config_)) applyConfig(config_);
   wp::Meta meta;
   if (storeOk_ && store_.loadMeta(meta)) clock_.restore(meta.lastEpoch, millis());
-  if (haveConfig_) hmi_.showBoot(WP_WIFI_SSID, config_.itemId);
 
   io_.begin();
   reader_.begin();
   if (!api_.begin()) LOGF("WP_DEVICE_KEY_HEX is not 64 hex characters");
-  net_.begin([]() { gTerminal->pulser_.abort(); });
+  net_.begin([]() { gTerminal->pulser_.abort(); });  // joins Wi-Fi meanwhile
+
+  while (millis() - brandShownMs < cfg::kBrandMs) delay(10);
+  hmi_.showBoot(WP_WIFI_SSID, haveConfig_ ? config_.itemId : 0);
   lastPersistMs_ = millis();
   LOGF("%s ready", cfg::kFirmwareVersion);
 }

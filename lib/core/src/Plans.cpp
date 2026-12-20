@@ -6,7 +6,7 @@
 
 namespace wp {
 
-const char* const kSupportName = "Integrado";
+const char* const kSupportName = "Tritech Technology";
 const char* const kAdminName = "Admin";
 
 namespace {

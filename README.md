@@ -12,7 +12,7 @@ This is replacement firmware for the Integrado "E-Red" card terminal: the ESP826
 | Server slow or down | Shows "Transaction Error", but the server may already have charged the card: charged, no ride | Decided by the offline policy, then settled with the server under the same transaction id. Charged exactly once, and only if the ride was given. |
 | Wi-Fi down | Whole terminal stuck in a reconnect loop | Keeps selling to known cards (see [offline play](#offline-play)) and shows "Offline" on the idle screen. |
 | Power cut mid-transaction | Lost | Journal on flash. On restart, unfinished requests are voided and given rides are recorded. |
-| Misread card | No checksum check: could charge another card | Checksum verified. A bad read shows "Tap Again!". |
+| Misread card | Frame never checked: could charge another card | Frame shape checked, and the checksum when the reader sends one (the E-Red reader ends its frames CR LF instead). A bad read shows "Tap Again!". |
 | Coin pulses | Blocking. Everything froze during pulses and screen holds. | Non-blocking. A pulse can be stretched by a slow loop but never shortened or skipped. |
 | Ride settings | EEPROM, set by the vendor | From the server, range-checked, cached on flash |
 | Ticket counts the module can't read | Recorded as 250 | Retried; never invented |
@@ -70,7 +70,7 @@ Everything about the ride (name, price, pulse pins and timings, ticket mode) com
 
 ```
 lib/core/   pure C++, no Arduino: unit-tested on the host
-  CardFrame     reader frame parser and checksum; legacy 26-char card number
+  CardFrame     reader frame parser (CR LF or checksum frames); legacy 26-char card number
   TapGate       turns reads into taps (presence gap + per-card cooldown)
   OfflinePolicy decides a tap without the server
   Plans         result code -> screens, I2C commands, ride; redemption screens
@@ -93,7 +93,7 @@ src/        the board
 
 ### A tap
 
-1. The reader frame passes its checksum, and `TapGate` accepts it as a new tap. Reads that arrive while the terminal is busy are dropped, never queued.
+1. The reader frame is well formed (and passes its checksum, if it has one), and `TapGate` accepts it as a new tap. Reads that arrive while the terminal is busy are dropped, never queued.
 2. The screen shows "Please Wait!".
 3. **Server reachable.** A `Pending` record with a fresh transaction id is written to flash, then `POST /v1/plays` is sent.
    - **Approved:** the record becomes `Committed`, the card cache is updated, the coin lines pulse, and the record is dropped.
@@ -146,7 +146,7 @@ The support name "Integrado" is `kSupportName` in [lib/core/src/Plans.cpp](lib/c
 
 These could not be verified without the hardware. Check each one on a spare board before a ride sees this firmware:
 
-1. **Card numbers.** Tap known cards and compare the logged 26-character numbers with the old system's records. Confirm the reader's checksum byte is the XOR of the 5 data bytes, as assumed. If it isn't, every tap will show "Tap Again!".
+1. **Card numbers.** Tap known cards and compare the logged 26-character numbers with the old system's records. Done on one terminal (2026-12-20): its reader sends `02`, 10 hex characters, `0D 0A`, `03`, and the debug build logs every reader frame in hex.
 2. **Coin pulses.** Lines are active high, 200 ms high / 200 ms low per line by default. Check on a scope or against the ride controller that one play credits exactly one play.
 3. **Redemption module.** Confirm that after status 0xFA the module clears its status once 0xFB/0xFC have been read. If it doesn't, each game would be reported twice. Also check what 0x10 and 0x0F do on a ticket ride.
 4. **Indicator (I²C address 4).** Confirm that 0x2A and 0x29 do what the original's did.

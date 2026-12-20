@@ -8,7 +8,7 @@ namespace wp {
 
 // Names on the error page's "Contact" line. The original showed the vendor
 // for faults it could not fix on site and "Admin" for the operator.
-extern const char* const kSupportName;  // "Integrado"
+extern const char* const kSupportName;  // "Tritech Technology"
 extern const char* const kAdminName;    // "Admin"
 
 // The Nextion pages of the existing display project, by number.

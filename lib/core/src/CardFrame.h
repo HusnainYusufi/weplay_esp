@@ -18,10 +18,13 @@ struct CardId {
   bool operator!=(const CardId& other) const { return !(*this == other); }
 };
 
-// Streaming parser for the RDM6300-style 125 kHz reader on GPIO2:
-// STX(0x02), 10 ASCII hex data characters, 2 ASCII hex checksum characters,
-// ETX(0x03). The checksum is the XOR of the five data bytes. The original
-// firmware never checked it; a mis-read could charge the wrong card.
+// Streaming parser for the 125 kHz reader on GPIO2: STX(0x02), 10 ASCII hex
+// data characters, then either
+//   - 2 ASCII hex checksum characters, the XOR of the five data bytes
+//     (RDM6300), checked here; or
+//   - CR LF, with no checksum: the reader on the existing E-Red terminals,
+//     whose frames give the legacy numbers their "13103" ending;
+// then ETX(0x03). A CR LF frame has nothing to check beyond its shape.
 class CardFrameParser {
  public:
   enum class Event : uint8_t {
@@ -35,13 +38,15 @@ class CardFrameParser {
   void reset();
 
  private:
-  static constexpr size_t kChars = 12;  // 10 data + 2 checksum
+  static constexpr size_t kDataChars = 10;
+  static constexpr size_t kChars = 12;  // data + 2 checksum characters, or CR LF
   bool checksumOk() const;
   void buildNumber();
 
   uint8_t buf_[kChars] = {};
   size_t len_ = 0;
   bool inFrame_ = false;
+  bool lineEnd_ = false;  // this frame ends CR LF, so it has no checksum
   CardId card_;
 };
 

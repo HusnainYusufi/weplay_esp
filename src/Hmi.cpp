@@ -8,7 +8,13 @@ namespace {
 const uint8_t kEnd[3] = {0xFF, 0xFF, 0xFF};
 }
 
-void Hmi::begin() { Serial.begin(cfg::kHmiBaud); }
+void Hmi::begin() {
+  Serial.begin(cfg::kHmiBaud);
+  // The boot ROM's start-up text reaches the display too. Ending it as a
+  // command makes the display drop it, so the first real command is not
+  // read as part of it.
+  Serial.write(kEnd, sizeof(kEnd));
+}
 
 void Hmi::command(const char* text) {
   Serial.print(text);
@@ -32,6 +38,13 @@ void Hmi::setText(const char* field, const char* value) {
   }
   Serial.print('"');
   Serial.write(kEnd, sizeof(kEnd));
+}
+
+void Hmi::showBrand(const char* name, const char* url) {
+  page(3);
+  setText("TitleText1", name);
+  setText("Ticket", url);
+  setText("RSSI3", "");
 }
 
 void Hmi::showBoot(const char* ssid, uint32_t itemId) {

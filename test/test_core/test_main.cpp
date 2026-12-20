@@ -66,6 +66,25 @@ void test_frame_bad_checksum_rejected() {
                     static_cast<int>(feedAll(p, frame, sizeof(frame) - 1)));
 }
 
+void test_frame_crlf_without_checksum_gives_legacy_number() {
+  // The E-Red terminals' reader: CR LF in place of the checksum.
+  CardFrameParser p;
+  const char frame[] = "\x02" "0F0016D8C3" "\r\n" "\x03";
+  TEST_ASSERT_EQUAL(static_cast<int>(CardFrameParser::Event::Card),
+                    static_cast<int>(feedAll(p, frame, sizeof(frame) - 1)));
+  TEST_ASSERT_EQUAL_STRING("24870484849546856675113103", p.card().number);
+}
+
+void test_frame_broken_line_end_rejected() {
+  CardFrameParser p;
+  const char crOnly[] = "\x02" "0F0016D8C3" "\r" "0" "\x03";
+  TEST_ASSERT_EQUAL(static_cast<int>(CardFrameParser::Event::BadFrame),
+                    static_cast<int>(feedAll(p, crOnly, sizeof(crOnly) - 1)));
+  const char lfFirst[] = "\x02" "0F0016D8C3" "\n\r" "\x03";
+  TEST_ASSERT_EQUAL(static_cast<int>(CardFrameParser::Event::BadFrame),
+                    static_cast<int>(feedAll(p, lfFirst, sizeof(lfFirst) - 1)));
+}
+
 void test_frame_lowercase_and_missing_etx_rejected() {
   CardFrameParser p;
   const char lower[] = "\x02" "0f0016d8c3" "02" "\x03";
@@ -361,7 +380,7 @@ void test_plan_errors_and_low_balance() {
   r.code = PlayResult::InvalidCard;
   o = planPlay(r, 3000);
   TEST_ASSERT_EQUAL_HEX8(i2c::kRedemptionNoTickets, o.redemptionCmd);
-  TEST_ASSERT_EQUAL_STRING("Integrado", o.screens[0].line3);
+  TEST_ASSERT_EQUAL_STRING("Tritech Technology", o.screens[0].line3);
 
   r.code = PlayResult::LowBalance;
   r.balanceMinor = 5000;
@@ -471,6 +490,8 @@ int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_frame_valid_gives_legacy_number);
   RUN_TEST(test_frame_bad_checksum_rejected);
+  RUN_TEST(test_frame_crlf_without_checksum_gives_legacy_number);
+  RUN_TEST(test_frame_broken_line_end_rejected);
   RUN_TEST(test_frame_lowercase_and_missing_etx_rejected);
   RUN_TEST(test_frame_resyncs_on_stx_and_ignores_noise);
   RUN_TEST(test_tap_held_card_is_one_tap);

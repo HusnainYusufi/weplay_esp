@@ -15,12 +15,20 @@ namespace cfg {
 
 constexpr const char* kFirmwareVersion = "WP2-ESP8266-1.0.0";
 
+// Shown for kBrandMs at every start, after the display's own start-up picture.
+constexpr const char* kBrandName = "Tritech Technology";
+constexpr const char* kBrandUrl = "tritechtechnology.com";
+constexpr uint32_t kBrandMs = 3000;
+
 // Nextion display on UART0 (GPIO1 TX, GPIO3 RX), 9600 baud. Debug logging
 // shares this port (see Log.h).
 constexpr uint32_t kHmiBaud = 9600;
 
-// 125 kHz card reader (RDM6300-style) on SoftwareSerial, receive only.
+// 125 kHz card reader on SoftwareSerial. Nothing is sent to it, but GPIO0 is
+// its TX pin as in the original firmware, which keeps it driven high: the
+// board may use that line for the reader.
 constexpr uint8_t kCardRxPin = 2;
+constexpr uint8_t kCardTxPin = 0;
 constexpr uint32_t kCardBaud = 9600;
 
 // I2C bus to the indicator (address 4) and the redemption module (5).
