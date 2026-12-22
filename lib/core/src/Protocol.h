@@ -26,4 +26,42 @@ bool constantTimeEqual(const char* a, const char* b, size_t len);
 // RFC 4122 version 4 UUID text (36 characters + NUL) from 16 random bytes.
 void formatUuidV4(char out[37], const uint8_t random[16]);
 
+// ---- Wireless setup (docs/API.md, "Setup") --------------------------------
+//
+// Finding the hub: the terminal broadcasts kDiscoverMessage to UDP port
+// kDiscoverPort; a hub answers "WEPLAY-HUB 1 <http port>" from its address.
+// Nothing in the answer is trusted beyond where to send requests: every
+// reply after it is signed.
+//
+// Getting a key: the portal shows a 12-digit setup code. Both sides derive
+// S = PBKDF2-HMAC-SHA256(code, kSetupKdfSalt, kSetupKdfIterations, 32 bytes),
+// slow enough that a captured request cannot be used to search the code
+// space in useful time. The terminal sends a fresh X25519
+// public key T with mac = HMAC(S, setupRequestToSign(T)); the hub answers
+// with its own fresh public key H, the device id, the device key XOR
+// HMAC(X25519 shared secret, setupPadToSign(T, H)), and a mac over all of it
+// keyed with S. The key never crosses the network in the clear, and only a
+// side that knows the code can complete the exchange.
+
+constexpr uint16_t kDiscoverPort = 8080;
+constexpr char kDiscoverMessage[] = "WEPLAY-DISCOVER 1";
+constexpr size_t kSetupCodeDigits = 12;
+constexpr char kSetupKdfSalt[] = "weplay-setup-v1";
+constexpr uint32_t kSetupKdfIterations = 10000;
+
+// Parses a hub's discovery answer. False for anything else.
+bool parseHubAnnouncement(const char* msg, size_t len, uint16_t& port);
+
+// Keeps the digits of a typed code ("1234 5678-9012"). False unless there
+// are exactly 12 digits and nothing but digits, spaces and dashes.
+bool normalizeSetupCode(char out[kSetupCodeDigits + 1], const char* typed);
+
+// "SETUP1\n<T hex>"
+size_t setupRequestToSign(char* out, size_t cap, const char* tapperPubHex);
+// "SETUP1-KEY\n<T hex>\n<H hex>"
+size_t setupPadToSign(char* out, size_t cap, const char* tapperPubHex, const char* hubPubHex);
+// "SETUP1-REPLY\n<T hex>\n<H hex>\n<device id>\n<key box hex>"
+size_t setupReplyToSign(char* out, size_t cap, const char* tapperPubHex, const char* hubPubHex,
+                        const char* deviceId, const char* keyBoxHex);
+
 }  // namespace wp

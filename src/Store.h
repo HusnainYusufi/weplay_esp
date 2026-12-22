@@ -3,6 +3,7 @@
 
 #include "Records.h"
 #include "RideConfig.h"
+#include "Settings.h"
 
 // Everything kept on flash (LittleFS), with the layout chosen for how
 // LittleFS behaves on this chip: a file write is atomic once the file is
@@ -10,6 +11,8 @@
 // costs at least one 8 KB block. Records are therefore grouped, 16 to a
 // file, and each change rewrites one small file:
 //
+//   /settings       Wi-Fi, identity, key and hub address (wireless setup)
+//   /boots          quick power-on count, for entering setup by hand
 //   /config         ride config
 //   /meta           clock estimate
 //   /j/<group>      journal: 16 TxnRecord slots, slot = seq % 16
@@ -20,6 +23,17 @@ class Store {
  public:
   // Mounts (formatting only if mounting fails) and indexes the journal.
   bool begin();
+
+  bool loadSettings(wp::Settings& out);
+  bool saveSettings(const wp::Settings& settings);
+  // Forgets what belongs to the ride this terminal served (config, card
+  // cache) when it takes on another identity. The journal is kept.
+  void forgetRide();
+
+  // Counts starts that may be someone switching the power on and off; the
+  // count is cleared once the terminal has run normally for a while.
+  uint8_t bumpBootCount();
+  void clearBootCount();
 
   bool loadConfig(wp::RideConfig& out);
   bool saveConfig(const wp::RideConfig& config);

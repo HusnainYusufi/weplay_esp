@@ -11,6 +11,7 @@
 #include "PulseTrain.h"
 #include "Records.h"
 #include "RideConfig.h"
+#include "Settings.h"
 #include "TapGate.h"
 #include "Text.h"
 
@@ -486,6 +487,61 @@ void test_money_formatting() {
   TEST_ASSERT_EQUAL_STRING("-1", out);
 }
 
+void test_settings_roundtrip_and_checks() {
+  Settings s;
+  copyText(s.ssid, sizeof(s.ssid), "Park WiFi");
+  copyText(s.pass, sizeof(s.pass), "secret pass");
+  copyText(s.deviceId, sizeof(s.deviceId), "ride-01");
+  for (int i = 0; i < 32; ++i) s.key[i] = static_cast<uint8_t>(i);
+  s.hubIp[0] = 192; s.hubIp[1] = 168; s.hubIp[2] = 1; s.hubIp[3] = 20;
+  s.hubPort = 8080;
+  uint8_t buf[kSettingsSize];
+  TEST_ASSERT_EQUAL(kSettingsSize, encodeSettings(s, buf, sizeof(buf)));
+  Settings back;
+  TEST_ASSERT_TRUE(decodeSettings(buf, sizeof(buf), back));
+  TEST_ASSERT_EQUAL_STRING("Park WiFi", back.ssid);
+  TEST_ASSERT_EQUAL_STRING("secret pass", back.pass);
+  TEST_ASSERT_EQUAL_STRING("ride-01", back.deviceId);
+  TEST_ASSERT_EQUAL_UINT8_ARRAY(s.key, back.key, 32);
+  TEST_ASSERT_EQUAL_UINT8(20, back.hubIp[3]);
+  TEST_ASSERT_EQUAL_UINT16(8080, back.hubPort);
+
+  buf[10] ^= 1;  // damaged
+  TEST_ASSERT_FALSE(decodeSettings(buf, sizeof(buf), back));
+  TEST_ASSERT_FALSE(decodeSettings(buf, sizeof(buf) - 1, back));
+  copyText(s.deviceId, sizeof(s.deviceId), "bad id!");
+  encodeSettings(s, buf, sizeof(buf));
+  TEST_ASSERT_FALSE(decodeSettings(buf, sizeof(buf), back));
+  TEST_ASSERT_TRUE(validDeviceId("terminal-0001_A"));
+  TEST_ASSERT_FALSE(validDeviceId(""));
+}
+
+void test_setup_protocol() {
+  uint16_t port = 0;
+  const char ok[] = "WEPLAY-HUB 1 8080";
+  TEST_ASSERT_TRUE(parseHubAnnouncement(ok, strlen(ok), port));
+  TEST_ASSERT_EQUAL_UINT16(8080, port);
+  const char* bad[] = {"WEPLAY-HUB 1 ", "WEPLAY-HUB 1 0", "WEPLAY-HUB 1 70000", "WEPLAY-HUB 2 8080",
+                       "WEPLAY-HUB 1 80x0", "WEPLAY-HUB 1 123456"};
+  for (const char* b : bad) TEST_ASSERT_FALSE(parseHubAnnouncement(b, strlen(b), port));
+
+  char code[kSetupCodeDigits + 1];
+  TEST_ASSERT_TRUE(normalizeSetupCode(code, "1234 5678-9012"));
+  TEST_ASSERT_EQUAL_STRING("123456789012", code);
+  TEST_ASSERT_FALSE(normalizeSetupCode(code, "1234 5678 901"));
+  TEST_ASSERT_FALSE(normalizeSetupCode(code, "1234 5678 90123"));
+  TEST_ASSERT_FALSE(normalizeSetupCode(code, "1234a5678901"));
+
+  char out[200];
+  setupRequestToSign(out, sizeof(out), "aa");
+  TEST_ASSERT_EQUAL_STRING("SETUP1\naa", out);
+  setupPadToSign(out, sizeof(out), "aa", "bb");
+  TEST_ASSERT_EQUAL_STRING("SETUP1-KEY\naa\nbb", out);
+  setupReplyToSign(out, sizeof(out), "aa", "bb", "ride-01", "cc");
+  TEST_ASSERT_EQUAL_STRING("SETUP1-REPLY\naa\nbb\nride-01\ncc", out);
+  TEST_ASSERT_EQUAL(0, setupReplyToSign(out, 8, "aa", "bb", "ride-01", "cc"));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_frame_valid_gives_legacy_number);
@@ -516,5 +572,7 @@ int main(int, char**) {
   RUN_TEST(test_strings_to_sign);
   RUN_TEST(test_uuid_and_compare);
   RUN_TEST(test_money_formatting);
+  RUN_TEST(test_settings_roundtrip_and_checks);
+  RUN_TEST(test_setup_protocol);
   return UNITY_END();
 }

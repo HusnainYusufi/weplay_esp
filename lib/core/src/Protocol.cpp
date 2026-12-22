@@ -1,6 +1,7 @@
 #include "Protocol.h"
 
 #include <stdio.h>
+#include <string.h>
 
 namespace wp {
 
@@ -40,6 +41,45 @@ void formatUuidV4(char out[37], const uint8_t random[16]) {
     out[pos++] = kHex[b[i] & 0x0F];
   }
   out[pos] = '\0';
+}
+
+bool parseHubAnnouncement(const char* msg, size_t len, uint16_t& port) {
+  static const char kPrefix[] = "WEPLAY-HUB 1 ";
+  const size_t prefixLen = sizeof(kPrefix) - 1;
+  if (len <= prefixLen || len > prefixLen + 5 || memcmp(msg, kPrefix, prefixLen) != 0) return false;
+  uint32_t value = 0;
+  for (size_t i = prefixLen; i < len; ++i) {
+    if (msg[i] < '0' || msg[i] > '9') return false;
+    value = value * 10 + static_cast<uint32_t>(msg[i] - '0');
+  }
+  if (value == 0 || value > 65535) return false;
+  port = static_cast<uint16_t>(value);
+  return true;
+}
+
+bool normalizeSetupCode(char out[kSetupCodeDigits + 1], const char* typed) {
+  size_t n = 0;
+  for (const char* p = typed; *p != '\0'; ++p) {
+    if (*p == ' ' || *p == '-') continue;
+    if (*p < '0' || *p > '9' || n == kSetupCodeDigits) return false;
+    out[n++] = *p;
+  }
+  out[n] = '\0';
+  return n == kSetupCodeDigits;
+}
+
+size_t setupRequestToSign(char* out, size_t cap, const char* tapperPubHex) {
+  return fitted(snprintf(out, cap, "SETUP1\n%s", tapperPubHex), cap);
+}
+
+size_t setupPadToSign(char* out, size_t cap, const char* tapperPubHex, const char* hubPubHex) {
+  return fitted(snprintf(out, cap, "SETUP1-KEY\n%s\n%s", tapperPubHex, hubPubHex), cap);
+}
+
+size_t setupReplyToSign(char* out, size_t cap, const char* tapperPubHex, const char* hubPubHex,
+                        const char* deviceId, const char* keyBoxHex) {
+  return fitted(snprintf(out, cap, "SETUP1-REPLY\n%s\n%s\n%s\n%s", tapperPubHex, hubPubHex, deviceId, keyBoxHex),
+                cap);
 }
 
 }  // namespace wp

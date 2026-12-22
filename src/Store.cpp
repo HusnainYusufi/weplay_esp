@@ -12,6 +12,8 @@ using wp::TxnRecord;
 namespace {
 
 constexpr uint8_t kSlots = 16;
+constexpr char kSettingsPath[] = "/settings";
+constexpr char kBootsPath[] = "/boots";
 constexpr char kConfigPath[] = "/config";
 constexpr char kMetaPath[] = "/meta";
 constexpr char kJournalDir[] = "/j";
@@ -159,6 +161,40 @@ bool Store::scanJournal() {
   nextSeq_ = maxSeq + 1;
   LOGF("journal: %u open, next seq %lu", openCount_, static_cast<unsigned long>(nextSeq_));
   return true;
+}
+
+bool Store::loadSettings(wp::Settings& out) {
+  uint8_t buf[wp::kSettingsSize];
+  return readExact(kSettingsPath, buf, sizeof(buf)) && wp::decodeSettings(buf, sizeof(buf), out);
+}
+
+bool Store::saveSettings(const wp::Settings& settings) {
+  uint8_t buf[wp::kSettingsSize];
+  size_t n = wp::encodeSettings(settings, buf, sizeof(buf));
+  bool ok = n == sizeof(buf) && writeVerified(kSettingsPath, buf, n);
+  memset(buf, 0, sizeof(buf));  // holds the key and the Wi-Fi password
+  return ok;
+}
+
+void Store::forgetRide() {
+  LittleFS.remove(kConfigPath);
+  for (unsigned bucket = 0; bucket < kSlots; ++bucket) {
+    char path[16];
+    snprintf(path, sizeof(path), "%s/%x", kCardDir, bucket);
+    LittleFS.remove(path);
+  }
+}
+
+uint8_t Store::bumpBootCount() {
+  uint8_t count = 0;
+  readExact(kBootsPath, &count, 1);
+  if (count < 255) ++count;
+  writeVerified(kBootsPath, &count, 1);
+  return count;
+}
+
+void Store::clearBootCount() {
+  if (LittleFS.exists(kBootsPath)) LittleFS.remove(kBootsPath);
 }
 
 bool Store::loadConfig(wp::RideConfig& out) {

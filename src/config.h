@@ -3,17 +3,12 @@
 
 // Board wiring and fixed tunables. Everything here matches the existing
 // E-Red terminal board (ESP8266EX, 4 MB flash) as the original firmware
-// drove it; nothing needs rewiring.
-
-#if __has_include("secrets.h")
-#include "secrets.h"
-#else
-#error "include/secrets.h is missing: copy include/secrets.example.h and fill it in"
-#endif
+// drove it; nothing needs rewiring. Nothing site- or terminal-specific is
+// compiled in: wireless setup stores that on the terminal (SetupMode.h).
 
 namespace cfg {
 
-constexpr const char* kFirmwareVersion = "WP2-ESP8266-1.0.0";
+constexpr const char* kFirmwareVersion = "WP2-ESP8266-1.1.0";
 
 // Shown for kBrandMs at every start, after the display's own start-up picture.
 constexpr const char* kBrandName = "Tritech Technology";

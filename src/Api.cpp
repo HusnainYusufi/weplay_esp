@@ -44,7 +44,16 @@ void putDeviceTime(JsonDocument& doc, uint32_t epoch) {
 
 }  // namespace
 
-bool Api::begin() { return wp::fromHex(key_, sizeof(key_), WP_DEVICE_KEY_HEX); }
+void Api::begin(const wp::Settings& settings) {
+  memcpy(key_, settings.key, sizeof(key_));
+  wp::copyText(deviceId_, sizeof(deviceId_), settings.deviceId);
+  setHub(settings.hubIp, settings.hubPort);
+}
+
+void Api::setHub(const uint8_t ip[4], uint16_t port) {
+  memcpy(hubIp_, ip, sizeof(hubIp_));
+  hubPort_ = port;
+}
 
 void Api::hmacHex(char out[65], const char* data, size_t len) const {
   br_hmac_key_context kc;
@@ -59,7 +68,7 @@ void Api::hmacHex(char out[65], const char* data, size_t len) const {
 
 Api::Reply Api::call(const char* method, const char* path, const String& body,
                      uint32_t timeoutMs, JsonDocument& reply) {
-  if (WiFi.status() != WL_CONNECTED) return Reply::Unknown;
+  if (WiFi.status() != WL_CONNECTED || hubPort_ == 0) return Reply::Unknown;
 
   uint8_t nonceBytes[16];
   ESP.random(nonceBytes, sizeof(nonceBytes));
@@ -79,11 +88,12 @@ Api::Reply Api::call(const char* method, const char* path, const String& body,
   HTTPClient http;
   http.setTimeout(static_cast<uint16_t>(timeoutMs));
   http.setReuse(false);
-  if (!http.begin(client, WP_API_HOST, WP_API_PORT, path)) return Reply::Unknown;
+  IPAddress hub(hubIp_[0], hubIp_[1], hubIp_[2], hubIp_[3]);
+  if (!http.begin(client, hub.toString(), hubPort_, path)) return Reply::Unknown;
   const char* collect[] = {kSignatureHeader};
   http.collectHeaders(collect, 1);
   http.addHeader("Content-Type", "application/json");
-  http.addHeader("X-Device-Id", WP_DEVICE_ID);
+  http.addHeader("X-Device-Id", deviceId_);
   http.addHeader("X-Timestamp", String(timestamp));
   http.addHeader("X-Nonce", nonce);
   http.addHeader("X-Signature", signature);
@@ -134,7 +144,7 @@ Api::Reply Api::getTime(uint32_t timeoutMs) {
 
 Api::Reply Api::getConfig(uint32_t timeoutMs, wp::RideConfig& out) {
   char path[96];
-  snprintf(path, sizeof(path), "/v1/devices/%s/config", WP_DEVICE_ID);
+  snprintf(path, sizeof(path), "/v1/devices/%s/config", deviceId_);
   JsonDocument doc;
   Reply r = call("GET", path, String(), timeoutMs, doc);
   if (r != Reply::Ok) return r;

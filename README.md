@@ -16,7 +16,7 @@ This is replacement firmware for the Integrado "E-Red" card terminal: the ESP826
 | Coin pulses | Blocking. Everything froze during pulses and screen holds. | Non-blocking. A pulse can be stretched by a slow loop but never shortened or skipped. |
 | Ride settings | EEPROM, set by the vendor | From the server, range-checked, cached on flash |
 | Ticket counts the module can't read | Recorded as 250 | Retried; never invented |
-| Credentials | Hard-coded in the binary | `include/secrets.h`, per device, not in git |
+| Credentials | Hard-coded in the binary | Nothing compiled in. Set up from a phone; the key comes from the site hub, encrypted (see [Setting up a terminal](#setting-up-a-terminal)) |
 | Server trust | None (anyone on the LAN could answer) | HMAC-signed requests and replies, per device key |
 
 Screens, texts, pages and I²C commands are the original's (see [Parity](#parity-with-the-original)). The deliberate changes:
@@ -30,7 +30,6 @@ Screens, texts, pages and I²C commands are the original's (see [Parity](#parity
 Requires PlatformIO (`pip install platformio`).
 
 ```sh
-cp include/secrets.example.h include/secrets.h   # then fill it in
 pio run -e esp8266                 # release build (warnings are errors in src/)
 pio run -e esp8266-debug           # with the debug log (see below)
 pio test -e native                 # host unit tests for lib/core (needs g++)
@@ -38,7 +37,7 @@ pio test -e native                 # host unit tests for lib/core (needs g++)
 
 On Windows without a host compiler, `pio pkg install -g -t platformio/toolchain-gccmingw32` provides one. Put `~/.platformio/packages/toolchain-gccmingw32/bin` on `PATH` before running `pio test`.
 
-Current numbers: 396 KB flash (38% of the sketch area) and 36.8 KB static RAM. There are 25 host tests and all pass.
+Current numbers: 436 KB flash (42% of the sketch area) and 39.9 KB static RAM. There are 30 host tests and all pass.
 
 ### Flashing
 
@@ -51,18 +50,18 @@ USB: `pio run -e esp8266 -t upload`, over the CP210x port at 115200 baud. Keep t
 
 The Nextion display and the debug log share UART0, as in the original. `esp8266-debug` builds print log lines at 9600 baud, each ended with `FF FF FF` so the display ignores them. Release builds print nothing.
 
-## Configuration
+## Setting up a terminal
 
-Each terminal's `include/secrets.h`:
+One firmware image serves every terminal: nothing about the site or the terminal is compiled in. A terminal is set up from a phone, with nothing plugged into it.
 
-| Setting | Notes |
-|---|---|
-| `WP_WIFI_SSID`, `WP_WIFI_PASS` | Site Wi-Fi |
-| `WP_STATIC_IP` … `WP_STATIC_DNS` | Optional; DHCP if left undefined |
-| `WP_API_HOST`, `WP_API_PORT` | Backend |
-| `WP_DEVICE_ID` | `[A-Za-z0-9_-]`, unique per terminal |
-| `WP_DEVICE_KEY_HEX` | 32-byte HMAC key as 64 hex characters, unique per terminal, also stored on the backend |
-| `WP_OTA_HOSTNAME`, `WP_OTA_PASSWORD` | ArduinoOTA. Use a long random password. |
+1. In the portal, register the terminal (Terminals, Register terminal). The portal shows a 12-digit **setup code**. It works once, for 24 hours; "Setup code" on the terminal's row makes a new one.
+2. Switch the terminal on. A terminal with no settings opens its own Wi-Fi network, `Weplay-Setup-XXXX`, and shows the name, a password and `Open 192.168.4.1` on its screen. To set up a terminal again, switch its power off and on three times, each time within 10 s of it starting.
+3. On a phone, join that network. The setup page opens by itself (or go to `192.168.4.1`). Choose the site Wi-Fi, type its password and the setup code.
+4. The terminal joins the Wi-Fi, finds the site hub by UDP broadcast, and swaps the code for its identity and key ([docs/API.md](docs/API.md#setup)). It saves them in `/settings` and restarts.
+
+Leaving the code empty when a terminal is already set up keeps its identity and only changes the Wi-Fi. Setup gives up after 15 minutes when there are settings to go back to. The address comes from DHCP; if the hub moves, the terminal finds it again after a few unanswered calls and keeps the new address once a signed reply comes from it.
+
+The OTA password is derived from the device key (the first 32 hex characters of HMAC-SHA256(key, "weplay-ota")), so nobody has to keep one per terminal.
 
 Everything about the ride (name, price, pulse pins and timings, ticket mode) comes from the server. Fixed tunables (timeouts, tap timings, offline limits) are in [src/config.h](src/config.h).
 
@@ -153,4 +152,5 @@ These could not be verified without the hardware. Check each one on a spare boar
 5. **Display.** Walk every screen (codes 1 to 9, offline, Tap Again, redemption). Check that the RSSI fields accept the plain dBm number (for example `-67`), as the original sent it.
 6. **Power cut.** Pull power during "Please Wait!" and again during pulses. After restart, the backend should show exactly one settled outcome per tap.
 7. **Outage.** Take the server down, play known and unknown cards, bring it back, and confirm the queue drains and balances reconcile.
-8. **OTA.** Update over the air with the password from `secrets.h`.
+8. **OTA.** Update over the air with the derived password (see [Setting up a terminal](#setting-up-a-terminal)).
+9. **Wireless setup.** From a phone: set up a new terminal, a terminal again (three power cycles), a Wi-Fi change with no code, and a wrong code.

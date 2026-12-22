@@ -249,6 +249,34 @@ Reply `200`:
 
 The terminal shows "E-Ticket Win" and "Ticket Balance" only when both values are above zero. Redemptions recorded while the server was unreachable are sent later, like offline plays.
 
+## Setup
+
+How a terminal with no settings finds the site hub and gets its identity and key, from a 12-digit setup code typed into its setup page (README, "Setting up a terminal"). Site hubs only; the cloud does not serve it.
+
+### Finding the hub
+
+The terminal broadcasts the 17 bytes `WEPLAY-DISCOVER 1` to UDP port **8080** of its subnet. Each hub answers, from its own address, `WEPLAY-HUB 1 <port>`: the HTTP port of the terminal API. The answer proves nothing; it only says where to send requests. A terminal in service searches again after three unanswered calls in a row (at most once a minute) and keeps a new address only once a signed reply has come from it.
+
+### `POST /v1/setup`
+
+Unsigned: the setup code takes the place of the device signature. With `S = PBKDF2-HMAC-SHA256(code, "weplay-setup-v1", 10000 iterations, 32 bytes)`, where `code` is the 12 digits without spaces:
+
+```json
+{ "version": 1, "tapper_pub": "<T: 64 hex>", "mac": "<hex HMAC-SHA256(S, \"SETUP1\\n\" + T)>" }
+```
+
+`T` is a fresh X25519 public key (the raw 32-byte u-coordinate, lowercase hex). The reply, `200`:
+
+```json
+{ "device_id": "ride-01", "hub_pub": "<H: 64 hex>", "key_box": "<64 hex>", "mac": "<64 hex>" }
+```
+
+- `H` is the hub's fresh X25519 public key.
+- `key_box` = device key XOR HMAC-SHA256(X25519 shared secret, `"SETUP1-KEY\n" + T + "\n" + H`).
+- `mac` = HMAC-SHA256(S, `"SETUP1-REPLY\n" + T + "\n" + H + "\n" + device_id + "\n" + key_box`).
+
+The terminal **must** check `mac` before using anything in the reply, and refuse an all-zero shared secret. Each code works once: the hub marks it used before it answers. Errors: `403` wrong, used or expired code; `422` malformed body or unusable public key; `429` too many tries (6 a minute per address, 30 in all); `503` the hub has not loaded its configuration yet.
+
 ## What the terminal does on its own
 
 The server can rely on these limits. They are set in `src/config.h`.

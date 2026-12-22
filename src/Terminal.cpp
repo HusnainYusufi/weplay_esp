@@ -1,10 +1,13 @@
 #include "Terminal.h"
 
 #include <Arduino.h>
+#include <user_interface.h>
 
 #include "Log.h"
 #include "OfflinePolicy.h"
+#include "Discovery.h"
 #include "Protocol.h"
+#include "SetupMode.h"
 #include "config.h"
 
 using wp::CardId;
@@ -18,6 +21,11 @@ Terminal* gTerminal = nullptr;
 constexpr uint32_t kBadFrameGraceMs = 300;  // a good frame this soon means the read was fine
 constexpr uint32_t kReadyRefreshMs = 60000;  // keeps the RSSI figure current
 constexpr uint32_t kBootScreenMs = 10000;
+constexpr uint8_t kSetupBoots = 3;           // quick power-ons in a row that open setup
+constexpr uint32_t kBootCountClearMs = 10000;
+constexpr uint8_t kUnansweredBeforeSearch = 3;
+constexpr uint32_t kDiscoverSpacingMs = 60000;
+constexpr uint32_t kDiscoverTimeoutMs = 1500;
 
 const wp::OfflineLimits kOfflineLimits{cfg::kOfflineMaxAgeS, cfg::kOfflineMaxPlays};
 
@@ -49,22 +57,48 @@ void Terminal::begin() {
 
   storeOk_ = store_.begin();
   if (!storeOk_) LOGF("storage unavailable: plays cannot be recorded");
+  enterSetupIfAsked(storeOk_ && store_.loadSettings(settings_));
   if (storeOk_ && store_.loadConfig(config_)) applyConfig(config_);
   wp::Meta meta;
   if (storeOk_ && store_.loadMeta(meta)) clock_.restore(meta.lastEpoch, millis());
 
   io_.begin();
   reader_.begin();
-  if (!api_.begin()) LOGF("WP_DEVICE_KEY_HEX is not 64 hex characters");
-  net_.begin([]() { gTerminal->pulser_.abort(); });  // joins Wi-Fi meanwhile
+  api_.begin(settings_);
+  if (settings_.hubPort == 0) unanswered_ = kUnansweredBeforeSearch;  // search at once
+  net_.begin(settings_, []() { gTerminal->pulser_.abort(); });  // joins Wi-Fi meanwhile
 
   while (millis() - brandShownMs < cfg::kBrandMs) delay(10);
-  hmi_.showBoot(WP_WIFI_SSID, haveConfig_ ? config_.itemId : 0);
+  hmi_.showBoot(settings_.ssid, haveConfig_ ? config_.itemId : 0);
   lastPersistMs_ = millis();
   LOGF("%s ready", cfg::kFirmwareVersion);
 }
 
+// Setup mode when there is nothing to run on, or when someone has switched
+// the power on and off kSetupBoots times, each within kBootCountClearMs of
+// starting. Only power-on and reset-pin starts count: a crash or a restart
+// after an update must never open setup by itself.
+void Terminal::enterSetupIfAsked(bool haveSettings) {
+  bool quickStart = false;
+  if (storeOk_) {
+    uint32_t reason = ESP.getResetInfoPtr()->reason;
+    if (reason == REASON_DEFAULT_RST || reason == REASON_EXT_SYS_RST) {
+      quickStart = store_.bumpBootCount() >= kSetupBoots;
+    } else {
+      store_.clearBootCount();
+    }
+  }
+  if (haveSettings && !quickStart) return;
+  if (storeOk_) store_.clearBootCount();
+  SetupMode setup(hmi_, store_, haveSettings ? &settings_ : nullptr);
+  setup.run();  // ends in a restart
+}
+
 void Terminal::loop() {
+  if (!bootCountCleared_ && millis() > kBootCountClearMs) {
+    bootCountCleared_ = true;
+    if (storeOk_) store_.clearBootCount();
+  }
   handleReader(millis());
   // Read the time again: a tap handled above may have blocked for seconds.
   uint32_t now = millis();
@@ -369,6 +403,7 @@ void Terminal::background(uint32_t now) {
     store_.saveMeta(meta);
   }
   if (!net_.connected() || static_cast<int32_t>(now - nextBackgroundMs_) < 0) return;
+  findHubIfLost(now);
 
   // One call per pass, most urgent first. answered = the server replied.
   bool answered;
@@ -386,6 +421,27 @@ void Terminal::background(uint32_t now) {
   }
   backoffMs_ = answered ? 0 : nextBackoff(backoffMs_);
   nextBackgroundMs_ = millis() + (answered ? cfg::kSyncSpacingMs : backoffMs_);
+}
+
+// The hub may have a new address (a DHCP lease, a new PC): after a few calls
+// in a row with no answer, ask the network where it is now.
+void Terminal::findHubIfLost(uint32_t now) {
+  if (unanswered_ < kUnansweredBeforeSearch) return;
+  if (lastDiscoverMs_ != 0 && !due(now, lastDiscoverMs_, kDiscoverSpacingMs)) return;
+  lastDiscoverMs_ = now == 0 ? 1 : now;
+  uint8_t ip[4];
+  uint16_t port = 0;
+  if (!discoverHub(ip, port, kDiscoverTimeoutMs)) return;
+  if (memcmp(ip, settings_.hubIp, sizeof(ip)) == 0 && port == settings_.hubPort) return;
+  // Used from now on, but kept on flash only once a signed reply proves it
+  // is our hub.
+  memcpy(settings_.hubIp, ip, sizeof(ip));
+  settings_.hubPort = port;
+  api_.setHub(ip, port);
+  hubMoved_ = true;
+  unanswered_ = 0;
+  backoffMs_ = 0;
+  nextBackgroundMs_ = millis();
 }
 
 // Sends the oldest journal record. Returns whether the server answered.
@@ -443,6 +499,15 @@ void Terminal::applyConfig(const wp::RideConfig& config) {
 }
 
 void Terminal::noteReply(Api::Reply reply) {
+  if (reply == Api::Reply::Unknown) {
+    if (unanswered_ < 255) ++unanswered_;
+  } else {
+    unanswered_ = 0;
+  }
+  if (hubMoved_ && (reply == Api::Reply::Ok || reply == Api::Reply::Rejected)) {
+    hubMoved_ = false;
+    if (storeOk_ && !store_.saveSettings(settings_)) LOGF("hub address save failed");
+  }
   switch (reply) {
     case Api::Reply::Ok:
     case Api::Reply::Rejected:

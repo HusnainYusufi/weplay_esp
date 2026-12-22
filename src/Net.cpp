@@ -2,9 +2,10 @@
 
 #include <ArduinoOTA.h>
 #include <ESP8266WiFi.h>
+#include <bearssl/bearssl.h>
 
 #include "Log.h"
-#include "config.h"
+#include "Text.h"
 
 namespace {
 Net::OtaStart gOnOtaStart = nullptr;
@@ -32,18 +33,27 @@ void logWifiEvents() {}
 #endif
 }  // namespace
 
-void Net::begin(OtaStart onOtaStart) {
+void Net::begin(const wp::Settings& settings, OtaStart onOtaStart) {
   gOnOtaStart = onOtaStart;
-  WiFi.persistent(false);  // credentials come from secrets.h, not flash
+  // "weplay-<device id>", cut to the 32 characters a DHCP host name may have.
+  snprintf(hostname_, sizeof(hostname_), "weplay-%.25s", settings.deviceId);
+  // A per-terminal OTA password nobody has to keep: whoever holds the
+  // device key can derive it, nobody else can.
+  br_hmac_key_context kc;
+  br_hmac_context hc;
+  uint8_t mac[32];
+  br_hmac_key_init(&kc, &br_sha256_vtable, settings.key, sizeof(settings.key));
+  br_hmac_init(&hc, &kc, 0);
+  br_hmac_update(&hc, "weplay-ota", 10);
+  br_hmac_out(&hc, mac);
+  wp::toHex(otaPassword_, mac, 16);
+
+  WiFi.persistent(false);  // credentials live in /settings, not the SDK's flash area
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
-  WiFi.hostname(WP_OTA_HOSTNAME);
-#ifdef WP_STATIC_IP
-  WiFi.config(IPAddress(WP_STATIC_IP), IPAddress(WP_STATIC_GATEWAY), IPAddress(WP_STATIC_SUBNET),
-              IPAddress(WP_STATIC_DNS));
-#endif
+  WiFi.hostname(hostname_);
   logWifiEvents();
-  WiFi.begin(WP_WIFI_SSID, WP_WIFI_PASS);
+  WiFi.begin(settings.ssid, settings.pass);
 }
 
 bool Net::connected() const { return WiFi.status() == WL_CONNECTED; }
@@ -59,8 +69,8 @@ void Net::rssiText(char* out, unsigned n) const {
 void Net::handleOta() {
   if (!connected()) return;
   if (!otaStarted_) {
-    ArduinoOTA.setHostname(WP_OTA_HOSTNAME);
-    ArduinoOTA.setPassword(WP_OTA_PASSWORD);
+    ArduinoOTA.setHostname(hostname_);
+    ArduinoOTA.setPassword(otaPassword_);
     ArduinoOTA.onStart([]() {
       // A filesystem image would erase the unsynced journal: refuse it.
       if (ArduinoOTA.getCommand() != U_FLASH) {

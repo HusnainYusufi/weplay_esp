@@ -9,6 +9,7 @@
 #include "Peripherals.h"
 #include "Plans.h"
 #include "Pulser.h"
+#include "Settings.h"
 #include "Store.h"
 #include "TapGate.h"
 
@@ -59,6 +60,8 @@ class Terminal {
   void tickPresentation(uint32_t now);
   void finishPresentation(uint32_t now);
 
+  void enterSetupIfAsked(bool haveSettings);
+  void findHubIfLost(uint32_t now);
   void background(uint32_t now);
   bool syncOne();
   bool refreshConfig();
@@ -81,6 +84,7 @@ class Terminal {
 
   State state_ = State::Idle;
   Presentation show_;
+  wp::Settings settings_;
   wp::RideConfig config_;
   bool haveConfig_ = false;
   bool storeOk_ = false;
@@ -101,4 +105,8 @@ class Terminal {
   uint32_t lastPersistMs_ = 0;
   uint32_t lastRedemptionPollMs_ = 0;
   uint32_t lastReadyMs_ = 0;
+  bool bootCountCleared_ = false;
+  uint8_t unanswered_ = 0;       // Unknown replies in a row
+  uint32_t lastDiscoverMs_ = 0;
+  bool hubMoved_ = false;        // new hub address, saved once it answers signed
 };

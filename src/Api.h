@@ -6,6 +6,7 @@
 #include "Plans.h"
 #include "Records.h"
 #include "RideConfig.h"
+#include "Settings.h"
 
 // The backend's play API (docs/API.md): JSON over HTTP, every request and
 // every reply signed with the device's HMAC-SHA256 key.
@@ -25,7 +26,9 @@ class Api {
   };
 
   explicit Api(wp::Clock& clock) : clock_(clock) {}
-  bool begin();  // false if the device key in secrets.h is malformed
+  void begin(const wp::Settings& settings);
+  // Where the hub is now (found again after it moved address).
+  void setHub(const uint8_t ip[4], uint16_t port);
 
   Reply getTime(uint32_t timeoutMs);
   Reply getConfig(uint32_t timeoutMs, wp::RideConfig& out);
@@ -41,4 +44,7 @@ class Api {
 
   wp::Clock& clock_;
   uint8_t key_[32] = {};
+  char deviceId_[wp::Settings::kIdLen] = {};
+  uint8_t hubIp_[4] = {};
+  uint16_t hubPort_ = 0;
 };
