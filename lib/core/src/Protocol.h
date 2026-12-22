@@ -33,10 +33,10 @@ void formatUuidV4(char out[37], const uint8_t random[16]);
 // Nothing in the answer is trusted beyond where to send requests: every
 // reply after it is signed.
 //
-// Getting a key: the portal shows a 12-digit setup code. Both sides derive
-// S = PBKDF2-HMAC-SHA256(code, kSetupKdfSalt, kSetupKdfIterations, 32 bytes),
-// slow enough that a captured request cannot be used to search the code
-// space in useful time. The terminal sends a fresh X25519
+// Getting a key: the portal shows a 16-digit setup code. Both sides derive
+// S = PBKDF2-HMAC-SHA256(code, kSetupKdfSalt, kSetupKdfIterations, 32 bytes).
+// The code is long enough (10^16) that a captured request cannot be used to
+// search the code space offline, and the iterations slow such a search further. The terminal sends a fresh X25519
 // public key T with mac = HMAC(S, setupRequestToSign(T)); the hub answers
 // with its own fresh public key H, the device id, the device key XOR
 // HMAC(X25519 shared secret, setupPadToSign(T, H)), and a mac over all of it
@@ -45,15 +45,21 @@ void formatUuidV4(char out[37], const uint8_t random[16]);
 
 constexpr uint16_t kDiscoverPort = 8080;
 constexpr char kDiscoverMessage[] = "WEPLAY-DISCOVER 1";
-constexpr size_t kSetupCodeDigits = 12;
+constexpr size_t kSetupCodeDigits = 16;
 constexpr char kSetupKdfSalt[] = "weplay-setup-v1";
 constexpr uint32_t kSetupKdfIterations = 10000;
 
 // Parses a hub's discovery answer. False for anything else.
 bool parseHubAnnouncement(const char* msg, size_t len, uint16_t& port);
 
-// Keeps the digits of a typed code ("1234 5678-9012"). False unless there
-// are exactly 12 digits and nothing but digits, spaces and dashes.
+// Parses the "hub" field of a signed GET /v1/time reply: the address the
+// hub took the request on, "a.b.c.d:port". A terminal keeps a found
+// address only when the hub's own signed answer names it, so a host that
+// answers discovery and relays to the real hub cannot become the address.
+bool parseHubAddress(const char* text, uint8_t ip[4], uint16_t& port);
+
+// Keeps the digits of a typed code ("1234 5678-9012 3456"). False unless
+// there are exactly 16 digits and nothing but digits, spaces and dashes.
 bool normalizeSetupCode(char out[kSetupCodeDigits + 1], const char* typed);
 
 // "SETUP1\n<T hex>"

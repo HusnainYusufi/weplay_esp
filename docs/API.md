@@ -81,7 +81,7 @@ Sign the bytes as sent and received, never a re-serialised JSON value.
 | Status | Terminal behaviour |
 |---|---|
 | 2xx, signed | Success. Every success body **must** include `now` (server Unix seconds); the terminal sets its clock from it. |
-| 401 | Its signature or clock was refused. It resyncs time with `GET /v1/time`. A play tap shows "Transaction Error"; queued records are retried. |
+| 401 | Its signature or clock was refused. A 401 is unsigned, so the terminal cannot tell it came from the server: it resyncs time with `GET /v1/time` and counts it as no answer when deciding whether to search for the hub. A play tap shows "Transaction Error" and gives no ride; the play is kept as cancelled and voided once the server answers signed, in case it was charged on the way. Queued records are retried. |
 | 408, 429, 5xx, no answer, bad signature | Outcome unknown. A play is decided by the offline policy and settled later with the same `txn_id`. Queued records are retried with backoff (2 s doubling to 60 s). |
 | Other 4xx, signed | Final: the server refused this request and did not act on it. A tap shows "Transaction Error"; a queued record is dropped. Use it only when retrying can never succeed, such as 409 (conflict) or 422 (invalid body). |
 
@@ -94,8 +94,10 @@ Error bodies may be `{"error": "<code>", "message": "<text>"}`. The terminal onl
 Gives the server time and serves as the health check. The terminal calls it when idle and nothing else has reached the server for 20 s.
 
 ```json
-{ "now": 1765800000 }
+{ "now": 1765800000, "hub": "192.168.1.20:8080" }
 ```
+
+A site hub adds `hub`: the address and port it took the request on, as it sees them. The reply is signed, so a terminal can use it to check that an address found by search is the hub itself and not a host relaying to it (see Setup). The cloud leaves it out.
 
 ### `GET /v1/devices/{device_id}/config`
 
@@ -251,15 +253,20 @@ The terminal shows "E-Ticket Win" and "Ticket Balance" only when both values are
 
 ## Setup
 
-How a terminal with no settings finds the site hub and gets its identity and key, from a 12-digit setup code typed into its setup page (README, "Setting up a terminal"). Site hubs only; the cloud does not serve it.
+How a terminal with no settings finds the site hub and gets its identity and key, from a 16-digit setup code typed into its setup page (README, "Setting up a terminal"). Site hubs only; the cloud does not serve it.
 
 ### Finding the hub
 
-The terminal broadcasts the 17 bytes `WEPLAY-DISCOVER 1` to UDP port **8080** of its subnet. Each hub answers, from its own address, `WEPLAY-HUB 1 <port>`: the HTTP port of the terminal API. The answer proves nothing; it only says where to send requests. A terminal in service searches again after three unanswered calls in a row (at most once a minute) and keeps a new address only once a signed reply has come from it.
+The terminal broadcasts the 17 bytes `WEPLAY-DISCOVER 1` to UDP port **8080** of its subnet. Each hub answers, from its own address, `WEPLAY-HUB 1 <port>`: the HTTP port of the terminal API. Any host on the network can answer, so the answer proves nothing. The terminal listens for the whole search (1.5 s in service, 4 s in setup) and keeps up to four different answers. It then uses an address only once the hub has proved it:
+
+- In service, and in setup without a code, it calls `GET /v1/time` signed with its own key. The address is kept only if the signed reply's `hub` names that same address; if it names another, that one is tried instead. Until an address is proved the terminal keeps the last proved one.
+- In setup with a code, the `POST /v1/setup` reply is keyed by the code, so only the real hub can answer it. Each answer is tried in turn.
+
+A terminal in service searches again after three calls in a row with no signed answer (no answer, an unsigned reply or a 401), at most once a minute.
 
 ### `POST /v1/setup`
 
-Unsigned: the setup code takes the place of the device signature. With `S = PBKDF2-HMAC-SHA256(code, "weplay-setup-v1", 10000 iterations, 32 bytes)`, where `code` is the 12 digits without spaces:
+Unsigned: the setup code takes the place of the device signature. With `S = PBKDF2-HMAC-SHA256(code, "weplay-setup-v1", 10000 iterations, 32 bytes)`, where `code` is the 16 digits without spaces (10^16 codes, each costing 10000 PBKDF2 iterations, so a captured request cannot be searched offline):
 
 ```json
 { "version": 1, "tapper_pub": "<T: 64 hex>", "mac": "<hex HMAC-SHA256(S, \"SETUP1\\n\" + T)>" }
@@ -275,7 +282,7 @@ Unsigned: the setup code takes the place of the device signature. With `S = PBKD
 - `key_box` = device key XOR HMAC-SHA256(X25519 shared secret, `"SETUP1-KEY\n" + T + "\n" + H`).
 - `mac` = HMAC-SHA256(S, `"SETUP1-REPLY\n" + T + "\n" + H + "\n" + device_id + "\n" + key_box`).
 
-The terminal **must** check `mac` before using anything in the reply, and refuse an all-zero shared secret. Each code works once: the hub marks it used before it answers. Errors: `403` wrong, used or expired code; `422` malformed body or unusable public key; `429` too many tries (6 a minute per address, 30 in all); `503` the hub has not loaded its configuration yet.
+The terminal **must** check `mac` before using anything in the reply, and refuse an all-zero shared secret. Each code works once: the hub marks it used before it answers. Errors: `403` wrong, used or expired code; `422` malformed body or unusable public key; `429` too many tries (6 a minute per IPv4 address or IPv6 /64); `503` the hub has not loaded its configuration yet.
 
 ## What the terminal does on its own
 

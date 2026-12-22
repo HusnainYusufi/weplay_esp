@@ -135,10 +135,12 @@ Api::Reply Api::call(const char* method, const char* path, const String& body,
   return Reply::Ok;
 }
 
-Api::Reply Api::getTime(uint32_t timeoutMs) {
+Api::Reply Api::getTime(uint32_t timeoutMs, char* hub, size_t hubCap) {
+  if (hub != nullptr && hubCap > 0) hub[0] = '\0';
   JsonDocument doc;
   Reply r = call("GET", "/v1/time", String(), timeoutMs, doc);
   if (r == Reply::Ok && !doc["now"].is<uint32_t>()) return Reply::Unknown;
+  if (r == Reply::Ok && hub != nullptr && hubCap > 0) wp::copyText(hub, hubCap, doc["hub"] | "");
   return r;
 }
 

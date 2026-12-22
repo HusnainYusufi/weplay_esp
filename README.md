@@ -54,12 +54,12 @@ The Nextion display and the debug log share UART0, as in the original. `esp8266-
 
 One firmware image serves every terminal: nothing about the site or the terminal is compiled in. A terminal is set up from a phone, with nothing plugged into it.
 
-1. In the portal, register the terminal (Terminals, Register terminal). The portal shows a 12-digit **setup code**. It works once, for 24 hours; "Setup code" on the terminal's row makes a new one.
-2. Switch the terminal on. A terminal with no settings opens its own Wi-Fi network, `Weplay-Setup-XXXX`, and shows the name, a password and `Open 192.168.4.1` on its screen. To set up a terminal again, switch its power off and on three times, each time within 10 s of it starting.
+1. In the portal, register the terminal (Terminals, Register terminal). The portal shows a 16-digit **setup code**. It works once, for 24 hours; "Setup code" on the terminal's row makes a new one.
+2. Switch the terminal on. A terminal with no settings opens its own Wi-Fi network, `Weplay-Setup-XXXX`, and shows the name, a 12-character password and `Open 192.168.4.1` on its screen. To set up a terminal again, switch its power off and on three times, each time within 10 s of it starting.
 3. On a phone, join that network. The setup page opens by itself (or go to `192.168.4.1`). Choose the site Wi-Fi, type its password and the setup code.
 4. The terminal joins the Wi-Fi, finds the site hub by UDP broadcast, and swaps the code for its identity and key ([docs/API.md](docs/API.md#setup)). It saves them in `/settings` and restarts.
 
-Leaving the code empty when a terminal is already set up keeps its identity and only changes the Wi-Fi. Setup gives up after 15 minutes when there are settings to go back to. The address comes from DHCP; if the hub moves, the terminal finds it again after a few unanswered calls and keeps the new address once a signed reply comes from it.
+Leaving the code empty when a terminal is already set up keeps its identity and only changes the Wi-Fi; the hub must still prove itself with a reply signed for that identity. Setup gives up after 15 minutes when there are settings to go back to. The address comes from DHCP; if the hub moves, the terminal searches again after a few calls with no signed answer, and keeps a new address only when the hub's signed reply names it.
 
 The OTA password is derived from the device key (the first 32 hex characters of HMAC-SHA256(key, "weplay-ota")), so nobody has to keep one per terminal.
 
@@ -115,7 +115,7 @@ When the server can't be reached, a card plays only if all of these hold:
 
 Anything else shows "Network Issue / Contact / Admin", or the low-balance screens.
 
-Without power the board has no clock. After a reboot with no network, it resumes from the last time it saved (every 5 minutes), so it runs behind by however long it was off. The 24 h limit therefore stretches by that much.
+Without power the board has no clock. After a reboot with no network, it resumes from the last time it saved (every 5 minutes) plus 6 h for the unknown time it was off, and saves that at once. Switching the power off and on therefore uses up the 24 h limit instead of stretching it. The server's time replaces the estimate at its first answer.
 
 ### Storage
 

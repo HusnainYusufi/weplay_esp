@@ -106,7 +106,6 @@ class Terminal {
   uint32_t lastRedemptionPollMs_ = 0;
   uint32_t lastReadyMs_ = 0;
   bool bootCountCleared_ = false;
-  uint8_t unanswered_ = 0;       // Unknown replies in a row
+  uint8_t unanswered_ = 0;       // unsigned or missing replies in a row
   uint32_t lastDiscoverMs_ = 0;
-  bool hubMoved_ = false;        // new hub address, saved once it answers signed
 };

@@ -57,6 +57,29 @@ bool parseHubAnnouncement(const char* msg, size_t len, uint16_t& port) {
   return true;
 }
 
+bool parseHubAddress(const char* text, uint8_t ip[4], uint16_t& port) {
+  uint8_t parsed[4];
+  const char* p = text;
+  for (uint8_t part = 0; part < 5; ++part) {
+    uint32_t value = 0;
+    uint8_t digits = 0;
+    while (*p >= '0' && *p <= '9') {
+      if (++digits > 5) return false;
+      value = value * 10 + static_cast<uint32_t>(*p++ - '0');
+    }
+    if (digits == 0) return false;
+    if (part < 4) {
+      if (value > 255 || *p++ != (part < 3 ? '.' : ':')) return false;
+      parsed[part] = static_cast<uint8_t>(value);
+    } else {
+      if (*p != '\0' || value == 0 || value > 65535) return false;
+      memcpy(ip, parsed, sizeof(parsed));
+      port = static_cast<uint16_t>(value);
+    }
+  }
+  return true;
+}
+
 bool normalizeSetupCode(char out[kSetupCodeDigits + 1], const char* typed) {
   size_t n = 0;
   for (const char* p = typed; *p != '\0'; ++p) {

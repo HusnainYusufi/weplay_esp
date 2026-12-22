@@ -15,7 +15,8 @@ class Api {
   enum class Reply : uint8_t {
     Ok,            // 2xx, signed by the server, body understood
     Rejected,      // signed 4xx: the server refused this request; retrying won't help
-    Unauthorized,  // 401: our signature or timestamp was refused
+    Unauthorized,  // 401 (unsigned, so it may not come from the server): our
+                   // signature or timestamp was refused
     Unknown,       // no answer, 408/429/5xx, or an unsigned or unreadable reply:
                    // the server may or may not have acted on it
   };
@@ -30,7 +31,9 @@ class Api {
   // Where the hub is now (found again after it moved address).
   void setHub(const uint8_t ip[4], uint16_t port);
 
-  Reply getTime(uint32_t timeoutMs);
+  // hub, if given, gets the signed reply's "hub" field: the address the hub
+  // took the request on ("" when the reply has none).
+  Reply getTime(uint32_t timeoutMs, char* hub = nullptr, size_t hubCap = 0);
   Reply getConfig(uint32_t timeoutMs, wp::RideConfig& out);
   // offline: the ride was already given; the server must record the play.
   Reply postPlay(const wp::TxnRecord& record, bool offline, uint32_t timeoutMs, PlayReply& out);

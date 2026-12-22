@@ -7,6 +7,7 @@
 #include <ESP8266WiFi.h>
 #include <bearssl/bearssl.h>
 
+#include "Api.h"
 #include "Discovery.h"
 #include "Log.h"
 #include "Protocol.h"
@@ -32,7 +33,9 @@ struct Job {
   char pass[wp::Settings::kPassLen] = {};
   char code[wp::kSetupCodeDigits + 1] = {};  // empty: keep the identity we have
   uint32_t stepStartMs = 0;
-  uint8_t hubIp[4] = {};
+  HubAddress hubs[kMaxHubAnswers] = {};  // what answered the search
+  size_t hubCount = 0;
+  uint8_t hubIp[4] = {};                 // the one that proved it is our hub
   uint16_t hubPort = 0;
   char message[96] = {};
   char deviceId[wp::Settings::kIdLen] = {};
@@ -44,7 +47,7 @@ struct Context {
   const wp::Settings* current = nullptr;
   ESP8266WebServer* server = nullptr;
   char apName[24] = {};
-  char apPass[9] = {};
+  char apPass[13] = {};
   char networks[kMaxNetworks][wp::Settings::kSsidLen] = {};
   uint8_t networkCount = 0;
   bool scanning = false;
@@ -141,9 +144,11 @@ bool x25519(uint8_t point[32], const uint8_t scalar[32]) {
 
 // ---- the work, once the form is sent ----------------------------------
 
-// Swaps the setup code for this terminal's identity and key. Fills the
-// settings' deviceId and key and returns nullptr, or returns what went wrong.
-const char* claim(wp::Settings& out) {
+// Swaps the setup code for this terminal's identity and key at one of the
+// addresses that answered the search. Fills the settings' deviceId and key
+// and returns nullptr, or returns what went wrong. Only the real hub can
+// answer with a reply keyed by the setup code.
+const char* claim(wp::Settings& out, const HubAddress& at) {
   uint8_t secret[32];
   setupSecret(secret, ctx.job.code);
 
@@ -178,8 +183,8 @@ const char* claim(wp::Settings& out) {
     HTTPClient http;
     http.setTimeout(kClaimTimeoutMs);
     http.setReuse(false);
-    IPAddress hub(ctx.job.hubIp[0], ctx.job.hubIp[1], ctx.job.hubIp[2], ctx.job.hubIp[3]);
-    if (http.begin(client, hub.toString(), ctx.job.hubPort, "/v1/setup")) {
+    IPAddress hub(at.ip[0], at.ip[1], at.ip[2], at.ip[3]);
+    if (http.begin(client, hub.toString(), at.port, "/v1/setup")) {
       http.addHeader("Content-Type", "application/json");
       status = http.POST(body);
       if (status > 0 && http.getSize() <= static_cast<int>(kMaxReplyBytes)) payload = http.getString();
@@ -267,11 +272,18 @@ void finish(wp::Settings& settings) {
 
   const wp::Settings* current = ctx.current;
   bool newIdentity = current == nullptr || strcmp(current->deviceId, settings.deviceId) != 0;
-  if (newIdentity && current != nullptr) {
+  if (newIdentity) {
+    // Plays not yet sent belong to the identity that recorded them: sent
+    // under another, they would be charged to the wrong ride and site.
     if (ctx.store->openCount() > 0) {
       char msg[96];
-      snprintf(msg, sizeof(msg), "This terminal still has %u plays to send as %.20s. Use a setup code for it.",
-               ctx.store->openCount(), current->deviceId);
+      if (current != nullptr) {
+        snprintf(msg, sizeof(msg), "This terminal still has %u plays to send as %.20s. Use a setup code for it.",
+                 ctx.store->openCount(), current->deviceId);
+      } else {
+        snprintf(msg, sizeof(msg), "This terminal has %u unsent plays and lost its settings. Call support.",
+                 ctx.store->openCount());
+      }
       fail(msg);
       return;
     }
@@ -303,15 +315,28 @@ void stepJob() {
       return;
     }
     case Step::Finding: {
-      if (!discoverHub(job.hubIp, job.hubPort, kFindTimeoutMs)) {
+      job.hubCount = discoverHubs(job.hubs, kFindTimeoutMs);
+      if (job.hubCount == 0) {
         fail("No hub answered on this Wi-Fi. Check the hub PC is on and on the same network.");
         return;
       }
       if (job.code[0] == '\0') {
-        // Same identity and key, new Wi-Fi or hub address.
-        wp::Settings settings = *ctx.current;
-        finish(settings);
-        wipe(&settings, sizeof(settings));
+        // Same identity and key, new Wi-Fi or hub address: keep an address
+        // only if the hub answers it signed with the key we already have.
+        wp::Clock clock;
+        Api api(clock);
+        api.begin(*ctx.current);
+        for (size_t i = 0; i < job.hubCount; ++i) {
+          HubAddress addr = job.hubs[i];
+          if (!proveHub(api, addr, kClaimTimeoutMs)) continue;
+          memcpy(job.hubIp, addr.ip, sizeof(job.hubIp));
+          job.hubPort = addr.port;
+          wp::Settings settings = *ctx.current;
+          finish(settings);
+          wipe(&settings, sizeof(settings));
+          return;
+        }
+        fail("No hub on this Wi-Fi knows this terminal. Use a setup code from the portal.");
         return;
       }
       setStep(Step::Claiming, "Getting the key");
@@ -319,7 +344,14 @@ void stepJob() {
     }
     case Step::Claiming: {
       wp::Settings settings;
-      const char* failure = claim(settings);
+      const char* failure = "No hub answered. Try again.";
+      for (size_t i = 0; i < job.hubCount; ++i) {
+        failure = claim(settings, job.hubs[i]);
+        if (failure != nullptr) continue;
+        memcpy(job.hubIp, job.hubs[i].ip, sizeof(job.hubIp));
+        job.hubPort = job.hubs[i].port;
+        break;
+      }
       if (failure == nullptr) {
         finish(settings);
       } else {
@@ -458,7 +490,7 @@ void handleRoot() {
             "<label for=pass>Wi-Fi password</label>"
             "<input id=pass name=pass type=password maxlength=64 autocomplete=off>"
             "<label for=code>Setup code</label>"
-            "<input id=code name=code inputmode=numeric autocomplete=off placeholder='1234 5678 9012'>"
+            "<input id=code name=code inputmode=numeric autocomplete=off placeholder='1234 5678 9012 3456'>"
             "<small>From the portal: Terminals, then this terminal. Each code works once.</small>"
             "<button>Set up</button></form>");
   if (ctx.current != nullptr) {
@@ -495,7 +527,7 @@ void handleSetup() {
   } else if (code.length() == 0 && ctx.current == nullptr) {
     problem = "Enter the setup code from the portal.";
   } else if (code.length() != 0 && !wp::normalizeSetupCode(job.code, code.c_str())) {
-    problem = "A setup code has 12 digits.";
+    problem = "A setup code has 16 digits.";
   }
   if (problem != nullptr) {
     setStep(Step::Failed, problem);
@@ -546,11 +578,17 @@ void SetupMode::run() {
 
   snprintf(ctx.apName, sizeof(ctx.apName), "Weplay-Setup-%04X",
            static_cast<unsigned>(ESP.getChipId() & 0xFFFF));
-  snprintf(ctx.apPass, sizeof(ctx.apPass), "%08lu",
-           static_cast<unsigned long>(ESP.random() % 100000000UL));
 
   WiFi.persistent(false);
   WiFi.mode(WIFI_AP_STA);
+  // With the radio on, ESP.random() draws on RF noise. 12 characters from
+  // 32 easy-to-read ones: 60 bits, beyond guessing in the minutes that
+  // setup stays open.
+  static const char kAlphabet[] = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+  for (size_t i = 0; i + 1 < sizeof(ctx.apPass); ++i) {
+    ctx.apPass[i] = kAlphabet[ESP.random() % (sizeof(kAlphabet) - 1)];
+  }
+  ctx.apPass[sizeof(ctx.apPass) - 1] = '\0';
   WiFi.disconnect();
   collectScan(WiFi.scanNetworks());
   WiFi.softAPConfig(kApIp, kApIp, IPAddress(255, 255, 255, 0));

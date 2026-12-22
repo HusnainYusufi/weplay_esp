@@ -525,12 +525,23 @@ void test_setup_protocol() {
                        "WEPLAY-HUB 1 80x0", "WEPLAY-HUB 1 123456"};
   for (const char* b : bad) TEST_ASSERT_FALSE(parseHubAnnouncement(b, strlen(b), port));
 
+  uint8_t ip[4] = {};
+  TEST_ASSERT_TRUE(parseHubAddress("192.168.1.20:8080", ip, port));
+  TEST_ASSERT_EQUAL_UINT8(192, ip[0]);
+  TEST_ASSERT_EQUAL_UINT8(20, ip[3]);
+  TEST_ASSERT_EQUAL_UINT16(8080, port);
+  const char* badAddr[] = {"", "192.168.1.20", "192.168.1.20:", "192.168.1:8080", "256.1.1.1:80",
+                           "1.2.3.4:0", "1.2.3.4:65536", "1.2.3.4:80x", "1.2.3.4.5:80", "a.b.c.d:80",
+                           "001234.1.1.1:80", "1.2.3.4:123456"};
+  for (const char* b : badAddr) TEST_ASSERT_FALSE(parseHubAddress(b, ip, port));
+
   char code[kSetupCodeDigits + 1];
-  TEST_ASSERT_TRUE(normalizeSetupCode(code, "1234 5678-9012"));
-  TEST_ASSERT_EQUAL_STRING("123456789012", code);
-  TEST_ASSERT_FALSE(normalizeSetupCode(code, "1234 5678 901"));
-  TEST_ASSERT_FALSE(normalizeSetupCode(code, "1234 5678 90123"));
-  TEST_ASSERT_FALSE(normalizeSetupCode(code, "1234a5678901"));
+  TEST_ASSERT_TRUE(normalizeSetupCode(code, "1234 5678-9012 3456"));
+  TEST_ASSERT_EQUAL_STRING("1234567890123456", code);
+  TEST_ASSERT_FALSE(normalizeSetupCode(code, "1234 5678 9012"));
+  TEST_ASSERT_FALSE(normalizeSetupCode(code, "1234 5678 9012 345"));
+  TEST_ASSERT_FALSE(normalizeSetupCode(code, "1234 5678 9012 34567"));
+  TEST_ASSERT_FALSE(normalizeSetupCode(code, "1234a5678901 3456"));
 
   char out[200];
   setupRequestToSign(out, sizeof(out), "aa");

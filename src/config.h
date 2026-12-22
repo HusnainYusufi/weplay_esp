@@ -8,7 +8,7 @@
 
 namespace cfg {
 
-constexpr const char* kFirmwareVersion = "WP2-ESP8266-1.1.0";
+constexpr const char* kFirmwareVersion = "WP2-ESP8266-1.2.0";
 
 // Shown for kBrandMs at every start, after the display's own start-up picture.
 constexpr const char* kBrandName = "Tritech Technology";
@@ -47,6 +47,7 @@ constexpr uint32_t kIdleQuietMs = 1500;          // no background calls this soo
 // Offline play (known cards only).
 constexpr uint32_t kOfflineMaxAgeS = 24UL * 3600;
 constexpr uint8_t kOfflineMaxPlays = 3;
+constexpr uint32_t kRestartClockStepS = 6UL * 3600;  // counted per restart without the server
 
 // Storage.
 constexpr uint16_t kJournalMaxOpen = 240;     // unsynced records kept for the server

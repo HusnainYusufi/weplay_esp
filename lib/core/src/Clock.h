@@ -5,7 +5,7 @@ namespace wp {
 
 // Wall-clock estimate from the server's time and millis(). There is no RTC
 // on the board. After a reboot without network the last persisted estimate
-// is restored, which runs behind by the power-off time.
+// is restored; the caller adds a fixed step for the unknown power-off time.
 class Clock {
  public:
   // From the server: authoritative.

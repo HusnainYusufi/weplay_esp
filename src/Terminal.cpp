@@ -60,7 +60,15 @@ void Terminal::begin() {
   enterSetupIfAsked(storeOk_ && store_.loadSettings(settings_));
   if (storeOk_ && store_.loadConfig(config_)) applyConfig(config_);
   wp::Meta meta;
-  if (storeOk_ && store_.loadMeta(meta)) clock_.restore(meta.lastEpoch, millis());
+  if (storeOk_ && store_.loadMeta(meta) && meta.lastEpoch != 0) {
+    // There is no RTC: how long the power was off is unknown. Each start
+    // without the server moves the clock on by kRestartClockStepS, saved at
+    // once, so switching off and on cannot keep a cached balance fresh for
+    // offline play. The server's time replaces it at the first answer.
+    meta.lastEpoch += cfg::kRestartClockStepS;
+    clock_.restore(meta.lastEpoch, millis());
+    store_.saveMeta(meta);
+  }
 
   io_.begin();
   reader_.begin();
@@ -179,9 +187,16 @@ Outcome Terminal::authorize(const CardId& card, uint32_t& removeAfterRideSeq) {
     case Api::Reply::Ok:
       return settleOnline(record, reply, removeAfterRideSeq);
     case Api::Reply::Rejected:
-    case Api::Reply::Unauthorized:
-      // The server refused the request itself: nothing was charged.
+      // The server refused the request itself (signed): nothing was charged.
       store_.remove(record.seq);
+      return wp::planTransactionError();
+    case Api::Reply::Unauthorized:
+      // Unsigned, so it may not be the server's answer: the play may have
+      // been charged on the way. No ride; keep the record as cancelled so
+      // the server is told to void it once it answers signed.
+      record.state = TxnRecord::State::Cancelled;
+      record.synced = false;
+      if (!store_.update(record)) LOGF("journal update failed for %s", record.txnId);
       return wp::planTransactionError();
     case Api::Reply::Unknown:
     default:
@@ -424,24 +439,30 @@ void Terminal::background(uint32_t now) {
 }
 
 // The hub may have a new address (a DHCP lease, a new PC): after a few calls
-// in a row with no answer, ask the network where it is now.
+// in a row with no answer, ask the network where it is now. Any host can
+// answer the search, so an address is used only once the hub has proved it
+// with a signed reply; until then the last proven one stays.
 void Terminal::findHubIfLost(uint32_t now) {
   if (unanswered_ < kUnansweredBeforeSearch) return;
   if (lastDiscoverMs_ != 0 && !due(now, lastDiscoverMs_, kDiscoverSpacingMs)) return;
   lastDiscoverMs_ = now == 0 ? 1 : now;
-  uint8_t ip[4];
-  uint16_t port = 0;
-  if (!discoverHub(ip, port, kDiscoverTimeoutMs)) return;
-  if (memcmp(ip, settings_.hubIp, sizeof(ip)) == 0 && port == settings_.hubPort) return;
-  // Used from now on, but kept on flash only once a signed reply proves it
-  // is our hub.
-  memcpy(settings_.hubIp, ip, sizeof(ip));
-  settings_.hubPort = port;
-  api_.setHub(ip, port);
-  hubMoved_ = true;
-  unanswered_ = 0;
-  backoffMs_ = 0;
-  nextBackgroundMs_ = millis();
+  HubAddress found[kMaxHubAnswers];
+  size_t count = discoverHubs(found, kDiscoverTimeoutMs);
+  for (size_t i = 0; i < count; ++i) {
+    if (!proveHub(api_, found[i], cfg::kBackgroundTimeoutMs)) continue;
+    bool moved = memcmp(found[i].ip, settings_.hubIp, sizeof(settings_.hubIp)) != 0 ||
+                 found[i].port != settings_.hubPort;
+    if (moved) {
+      memcpy(settings_.hubIp, found[i].ip, sizeof(settings_.hubIp));
+      settings_.hubPort = found[i].port;
+      if (storeOk_ && !store_.saveSettings(settings_)) LOGF("hub address save failed");
+    }
+    noteReply(Api::Reply::Ok);
+    backoffMs_ = 0;
+    nextBackgroundMs_ = millis();
+    return;
+  }
+  api_.setHub(settings_.hubIp, settings_.hubPort);
 }
 
 // Sends the oldest journal record. Returns whether the server answered.
@@ -499,14 +520,13 @@ void Terminal::applyConfig(const wp::RideConfig& config) {
 }
 
 void Terminal::noteReply(Api::Reply reply) {
-  if (reply == Api::Reply::Unknown) {
+  // Only a signed reply shows the hub is where we think it is. A 401 is
+  // unsigned: a host that took over the hub's address could send nothing
+  // else, and it must not stop the terminal looking for the real hub.
+  if (reply == Api::Reply::Unknown || reply == Api::Reply::Unauthorized) {
     if (unanswered_ < 255) ++unanswered_;
   } else {
     unanswered_ = 0;
-  }
-  if (hubMoved_ && (reply == Api::Reply::Ok || reply == Api::Reply::Rejected)) {
-    hubMoved_ = false;
-    if (storeOk_ && !store_.saveSettings(settings_)) LOGF("hub address save failed");
   }
   switch (reply) {
     case Api::Reply::Ok:
