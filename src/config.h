@@ -8,7 +8,7 @@
 
 namespace cfg {
 
-constexpr const char* kFirmwareVersion = "WP2-ESP8266-1.2.0";
+constexpr const char* kFirmwareVersion = "WP2-ESP8266-1.2.1";
 
 // Shown for kBrandMs at every start, after the display's own start-up picture.
 constexpr const char* kBrandName = "Tritech Technology";

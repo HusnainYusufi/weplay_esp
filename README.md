@@ -55,7 +55,7 @@ The Nextion display and the debug log share UART0, as in the original. `esp8266-
 One firmware image serves every terminal: nothing about the site or the terminal is compiled in. A terminal is set up from a phone, with nothing plugged into it.
 
 1. In the portal, register the terminal (Terminals, Register terminal). The portal shows a 16-digit **setup code**. It works once, for 24 hours; "Setup code" on the terminal's row makes a new one.
-2. Switch the terminal on. A terminal with no settings opens its own Wi-Fi network, `Weplay-Setup-XXXX`, and shows the name, a 12-character password and `Open 192.168.4.1` on its screen. To set up a terminal again, switch its power off and on three times, each time within 10 s of it starting.
+2. Switch the terminal on. A terminal with no settings opens its own Wi-Fi network, `Weplay-Setup-XXXX`, and shows the name, a 10-character password and the address `192.168.4.1` on its screen. To set up a terminal again, switch its power off and on three times, each time within 10 s of it starting.
 3. On a phone, join that network. The setup page opens by itself (or go to `192.168.4.1`). Choose the site Wi-Fi, type its password and the setup code.
 4. The terminal joins the Wi-Fi, finds the site hub by UDP broadcast, and swaps the code for its identity and key ([docs/API.md](docs/API.md#setup)). It saves them in `/settings` and restarts.
 

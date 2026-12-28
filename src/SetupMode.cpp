@@ -47,7 +47,7 @@ struct Context {
   const wp::Settings* current = nullptr;
   ESP8266WebServer* server = nullptr;
   char apName[24] = {};
-  char apPass[13] = {};
+  char apPass[11] = {};
   char networks[kMaxNetworks][wp::Settings::kSsidLen] = {};
   uint8_t networkCount = 0;
   bool scanning = false;
@@ -76,7 +76,7 @@ void showLines(const char* a, const char* b, const char* c) {
 void showJoinInfo() {
   char pass[24];
   snprintf(pass, sizeof(pass), "Pass %s", ctx.apPass);
-  showLines(ctx.apName, pass, "Open 192.168.4.1");
+  showLines(ctx.apName, pass, "192.168.4.1");
 }
 
 void setStep(Step step, const char* message) {
@@ -581,10 +581,11 @@ void SetupMode::run() {
 
   WiFi.persistent(false);
   WiFi.mode(WIFI_AP_STA);
-  // With the radio on, ESP.random() draws on RF noise. 12 characters from
-  // 32 easy-to-read ones: 60 bits, beyond guessing in the minutes that
-  // setup stays open.
-  static const char kAlphabet[] = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+  // With the radio on, ESP.random() draws on RF noise. 10 characters from
+  // 30 easy-to-read ones: 49 bits, beyond guessing in the minutes that
+  // setup stays open. Ten, without the wide M and W, so "Pass " and the
+  // password fit the display's line in full.
+  static const char kAlphabet[] = "23456789ABCDEFGHJKLNPQRSTUVXYZ";
   for (size_t i = 0; i + 1 < sizeof(ctx.apPass); ++i) {
     ctx.apPass[i] = kAlphabet[ESP.random() % (sizeof(kAlphabet) - 1)];
   }
