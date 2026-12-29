@@ -9,14 +9,13 @@
 #include "Settings.h"
 
 class HTTPClient;
-class WiFiClient;
 
 // Reads a reply's body into out through the connection itself, at most cap
 // bytes: with a Content-Length, exactly that many; without one, until the
 // sender closes. False when the body is larger than cap, cut short, or not
 // all there within timeoutMs. (HTTPClient::getString() reads a body that
 // has no Content-Length without any limit.)
-bool readBody(HTTPClient& http, WiFiClient& client, String& out, size_t cap, uint32_t timeoutMs);
+bool readBody(HTTPClient& http, String& out, size_t cap, uint32_t timeoutMs);
 
 // The backend's play API (docs/API.md): JSON over HTTP, every request and
 // every reply signed with the device's HMAC-SHA256 key.

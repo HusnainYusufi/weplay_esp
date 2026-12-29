@@ -57,8 +57,12 @@ void putDeviceTime(JsonDocument& doc, uint32_t epoch) {
 
 }  // namespace
 
-bool readBody(HTTPClient& http, WiFiClient& client, String& out, size_t cap, uint32_t timeoutMs) {
+bool readBody(HTTPClient& http, String& out, size_t cap, uint32_t timeoutMs) {
   out = String();
+  // HTTPClient connects a copy of the client given to begin(): read from its own.
+  WiFiClient* stream = http.getStreamPtr();
+  if (stream == nullptr) return false;
+  WiFiClient& client = *stream;
   const int size = http.getSize();  // -1: no Content-Length
   if (size > static_cast<int>(cap)) return false;
   const size_t want = size >= 0 ? static_cast<size_t>(size) : cap + 1;  // one more shows it is too big
@@ -146,7 +150,7 @@ Api::Reply Api::call(const char* method, const char* path, const String& body,
     return Reply::Unknown;
   }
   String payload;
-  bool whole = readBody(http, client, payload, kMaxReplyBytes, timeoutMs);
+  bool whole = readBody(http, payload, kMaxReplyBytes, timeoutMs);
   String replySignature = http.header(kSignatureHeader);
   http.end();
   if (!whole) {

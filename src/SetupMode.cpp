@@ -199,7 +199,7 @@ struct Exchange {
   http.addHeader("Content-Type", "application/json");
   int status = http.POST(body);
   // Too big or cut short leaves payload empty: "an unexpected answer".
-  if (status > 0 && !readBody(http, client, payload, kMaxReplyBytes, kClaimTimeoutMs)) payload = String();
+  if (status > 0 && !readBody(http, payload, kMaxReplyBytes, kClaimTimeoutMs)) payload = String();
   http.end();
   return status;
 }
