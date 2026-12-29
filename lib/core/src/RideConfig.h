@@ -6,6 +6,12 @@ namespace wp {
 
 constexpr uint8_t kNoPin = 0xFF;
 
+// Offline plays per card before it must be seen online again: the owner's
+// setting (config "offline_grace_plays", 0 to 10; 0 turns offline play off).
+// A hub that does not send it gets the limit terminals always had.
+constexpr uint8_t kDefaultOfflinePlays = 3;
+constexpr uint8_t kMaxOfflinePlays = 10;
+
 // What the server provisions for this ride (the original's GetRideVariables
 // + RideItemByItemId, merged). Cached on flash so the terminal can run
 // offline and after a reboot without the server.
@@ -29,6 +35,7 @@ struct RideConfig {
   // the redemption module is left armed after a paid play. Online, the play
   // response's value wins; offline, this cached one is used.
   uint16_t redemptionInfo = 0;
+  uint8_t offlinePlays = kDefaultOfflinePlays;
 };
 
 constexpr uint16_t kRedemptionTicketRide = 15;
@@ -46,8 +53,12 @@ bool validateRideConfig(const RideConfig& config, const char** why);
 
 bool isPulsePinAllowed(uint8_t pin);
 
-constexpr size_t kRideConfigSize = 65;
+// Stored on flash. Version 2 added offlinePlays; a version 1 record (from
+// firmware before 1.3.0) still loads, with the default limit.
+constexpr size_t kRideConfigSize = 66;
+constexpr size_t kRideConfigSizeV1 = 65;
 size_t encodeRideConfig(const RideConfig& config, uint8_t* out, size_t cap);
+// len: the whole record, either version.
 bool decodeRideConfig(const uint8_t* in, size_t len, RideConfig& out);
 
 }  // namespace wp

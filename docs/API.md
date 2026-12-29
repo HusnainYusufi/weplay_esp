@@ -12,6 +12,7 @@ This is the contract between the ride terminal firmware (ESP8266, this repo) and
   - as a void: no ride was given.
   
   This holds however many timeouts, retries and reboots happen along the way.
+- **User-Agent** is `WP2-ESP8266-<version>`, with ` WP-FLEET-BUILD` added in fleet builds. It is for logs only; nothing is signed over it.
 
 ## Authentication
 
@@ -94,14 +95,16 @@ Error bodies may be `{"error": "<code>", "message": "<text>"}`. The terminal onl
 Gives the server time and serves as the health check. The terminal calls it when idle and nothing else has reached the server for 20 s.
 
 ```json
-{ "now": 1765800000, "hub": "192.168.1.20:8080" }
+{ "now": 1765800000, "hub": "192.168.1.20:8080", "config_rev": "3f9a0c21d4e5b678" }
 ```
 
 A site hub adds `hub`: the address and port it took the request on, as it sees them. The reply is signed, so a terminal can use it to check that an address found by search is the hub itself and not a host relaying to it (see Setup). The cloud leaves it out.
 
+`config_rev` (optional): 16 lowercase hex digits that change whenever this terminal's config would (the hub uses the first 16 hex digits of the SHA-256 of the config reply without `now`; when there is no config, such as no ride yet, it reflects that error). The config reply carries the same value. When `/v1/time` gives a revision other than that of the config the terminal fetched last, the terminal fetches its config at once, so a change in the portal reaches it within the 20 s health interval. A fetch answered with an error records `/v1/time`'s revision instead, so the same error is not fetched again until the revision changes. The terminal keeps the revision in RAM and fetches its config once at every start. Without `config_rev` (an older hub), or with anything but 16 hex digits, it fetches every 30 minutes.
+
 ### `GET /v1/devices/{device_id}/config`
 
-Gives the ride this terminal sells. The terminal fetches it at start and every 30 minutes, and keeps the last good one on flash so it can sell offline.
+Gives the ride this terminal sells. The terminal fetches it at start, every 30 minutes, when `/v1/time` shows a new `config_rev`, and after a play declined with result `2` (the price it showed is gone). It keeps the last good one on flash so it can sell offline.
 
 ```json
 {
@@ -116,6 +119,8 @@ Gives the ride this terminal sells. The terminal fetches it at start and every 3
   "settle_ms": 3000,
   "pulses": 1,
   "redemption_info": 0,
+  "offline_grace_plays": 3,
+  "config_rev": "3f9a0c21d4e5b678",
   "now": 1765800000
 }
 ```
@@ -133,6 +138,8 @@ Gives the ride this terminal sells. The terminal fetches it at start and every 3
 | `settle_ms` | how long the result screen stays up, 0 to 10000 |
 | `pulses` | coin pulses per play, 1 to 10 |
 | `redemption_info` | `15` for a ticket-redemption ride, otherwise any other value (legacy RedemptionInfo) |
+| `config_rev` | optional, as in `/v1/time`; read even when the config is refused, so a bad config is not fetched again until it changes |
+| `offline_grace_plays` | offline plays a card may have before it must be seen online again, 0 to 10; `0` turns offline play off. Optional: without it the terminal allows 3. Any other value (out of range, not a whole number) fails the config |
 
 A config that fails these checks gets a signed `422` or `200` with the bad value. Either way the terminal keeps running its previous config and logs which field it refused.
 
@@ -259,7 +266,7 @@ How a terminal with no settings finds the site hub and gets its identity and key
 
 The terminal broadcasts the 17 bytes `WEPLAY-DISCOVER 1` to UDP port **8080** of its subnet. Each hub answers, from its own address, `WEPLAY-HUB 1 <port>`: the HTTP port of the terminal API. Any host on the network can answer, so the answer proves nothing. The terminal listens for the whole search (1.5 s in service, 4 s in setup) and keeps up to four different answers. It then uses an address only once the hub has proved it:
 
-- In service, and in setup without a code, it calls `GET /v1/time` signed with its own key. The address is kept only if the signed reply's `hub` names that same address; if it names another, that one is tried instead. Until an address is proved the terminal keeps the last proved one.
+- In service, and in setup without a code, it calls `GET /v1/time` signed with its own key. Setup opened by power cycles is always of this kind: a terminal that already has an identity takes a setup code only in full setup, opened from the reset button inside its case (README, "Setting up a terminal"). So a host that answers the search cannot become a terminal's hub by inventing a code. The address is kept only if the signed reply's `hub` names that same address; if it names another, that one is tried instead. Until an address is proved the terminal keeps the last proved one.
 - In setup with a code, the `POST /v1/setup` reply is keyed by the code, so only the real hub can answer it. Each answer is tried in turn.
 
 A terminal in service searches again after three calls in a row with no signed answer (no answer, an unsigned reply or a 401), at most once a minute.
@@ -291,7 +298,9 @@ The server can rely on these limits. They are set in `src/config.h`.
 - **Offline plays.** A card may play offline only if all of these hold:
   - an online reply in the last 24 h said `offline_eligible: true`;
   - its last known balance, less offline plays not yet accepted by the server, covers the price;
-  - it has played offline fewer than 3 times since that reply.
+  - it has played offline fewer times since that reply than `offline_grace_plays` (3 when the config has none; 0 means never).
+  
+  A later reply for the card with `offline_eligible` false, whatever its result, takes it off the terminal's offline list.
   
   Unknown cards are refused offline.
 - **Queue.** At most 240 unsettled records, all kept on flash. When the queue is full, new taps are refused ("Transaction Error") rather than played without a record.

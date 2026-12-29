@@ -13,6 +13,11 @@ namespace {
 
 constexpr size_t kMaxReplyBytes = 2048;
 const char* const kSignatureHeader = "X-Signature";
+#if defined(WP_FLEET_BUILD) && WP_FLEET_BUILD
+const char kBuildMarker[] = " WP-FLEET-BUILD";
+#else
+const char kBuildMarker[] = "";
+#endif
 
 void sha256Hex(char out[65], const char* data, size_t len) {
   br_sha256_context ctx;
@@ -34,6 +39,14 @@ Api::Reply classify(int status, bool signedOk) {
   return Api::Reply::Rejected;
 }
 
+// A reply's "config_rev", whole or not at all: a cut-down longer value must
+// not pass for a revision.
+void copyRev(const JsonDocument& doc, char* out, size_t cap) {
+  if (out == nullptr || cap == 0) return;
+  const char* rev = doc["config_rev"] | "";
+  if (strlen(rev) < cap) wp::copyText(out, cap, rev);
+}
+
 void putDeviceTime(JsonDocument& doc, uint32_t epoch) {
   if (epoch != 0) {
     doc["device_time"] = epoch;
@@ -44,7 +57,34 @@ void putDeviceTime(JsonDocument& doc, uint32_t epoch) {
 
 }  // namespace
 
+bool readBody(HTTPClient& http, WiFiClient& client, String& out, size_t cap, uint32_t timeoutMs) {
+  out = String();
+  const int size = http.getSize();  // -1: no Content-Length
+  if (size > static_cast<int>(cap)) return false;
+  const size_t want = size >= 0 ? static_cast<size_t>(size) : cap + 1;  // one more shows it is too big
+  if (!out.reserve(size >= 0 ? want : 256)) return false;
+  uint8_t chunk[128];
+  const uint32_t startMs = millis();
+  while (out.length() < want) {
+    int ready = client.available();
+    if (ready > 0) {
+      size_t n = want - out.length();
+      if (n > sizeof(chunk)) n = sizeof(chunk);
+      if (n > static_cast<size_t>(ready)) n = static_cast<size_t>(ready);
+      int got = client.read(chunk, n);
+      if (got <= 0 || !out.concat(reinterpret_cast<const char*>(chunk), got)) return false;
+      continue;
+    }
+    if (!client.connected()) break;  // the sender has finished
+    if (millis() - startMs > timeoutMs) return false;
+    delay(1);
+  }
+  if (out.length() > cap) return false;
+  return size < 0 || out.length() == static_cast<size_t>(size);
+}
+
 void Api::begin(const wp::Settings& settings) {
+  snprintf(userAgent_, sizeof(userAgent_), "%s%s", cfg::kFirmwareVersion, kBuildMarker);
   memcpy(key_, settings.key, sizeof(key_));
   wp::copyText(deviceId_, sizeof(deviceId_), settings.deviceId);
   setHub(settings.hubIp, settings.hubPort);
@@ -90,6 +130,7 @@ Api::Reply Api::call(const char* method, const char* path, const String& body,
   http.setReuse(false);
   IPAddress hub(hubIp_[0], hubIp_[1], hubIp_[2], hubIp_[3]);
   if (!http.begin(client, hub.toString(), hubPort_, path)) return Reply::Unknown;
+  http.setUserAgent(userAgent_);
   const char* collect[] = {kSignatureHeader};
   http.collectHeaders(collect, 1);
   http.addHeader("Content-Type", "application/json");
@@ -104,15 +145,14 @@ Api::Reply Api::call(const char* method, const char* path, const String& body,
     http.end();
     return Reply::Unknown;
   }
-  int size = http.getSize();
-  if (size > static_cast<int>(kMaxReplyBytes)) {
-    http.end();
-    return Reply::Unknown;
-  }
-  String payload = http.getString();
+  String payload;
+  bool whole = readBody(http, client, payload, kMaxReplyBytes, timeoutMs);
   String replySignature = http.header(kSignatureHeader);
   http.end();
-  if (payload.length() > kMaxReplyBytes) return Reply::Unknown;
+  if (!whole) {
+    LOGF("%s %s: reply too big or cut short", method, path);
+    return Reply::Unknown;
+  }
 
   char payloadHash[65];
   sha256Hex(payloadHash, payload.c_str(), payload.length());
@@ -135,21 +175,25 @@ Api::Reply Api::call(const char* method, const char* path, const String& body,
   return Reply::Ok;
 }
 
-Api::Reply Api::getTime(uint32_t timeoutMs, char* hub, size_t hubCap) {
+Api::Reply Api::getTime(uint32_t timeoutMs, char* hub, size_t hubCap, char* configRev, size_t revCap) {
   if (hub != nullptr && hubCap > 0) hub[0] = '\0';
+  if (configRev != nullptr && revCap > 0) configRev[0] = '\0';
   JsonDocument doc;
   Reply r = call("GET", "/v1/time", String(), timeoutMs, doc);
   if (r == Reply::Ok && !doc["now"].is<uint32_t>()) return Reply::Unknown;
   if (r == Reply::Ok && hub != nullptr && hubCap > 0) wp::copyText(hub, hubCap, doc["hub"] | "");
+  if (r == Reply::Ok) copyRev(doc, configRev, revCap);
   return r;
 }
 
-Api::Reply Api::getConfig(uint32_t timeoutMs, wp::RideConfig& out) {
+Api::Reply Api::getConfig(uint32_t timeoutMs, wp::RideConfig& out, char* configRev, size_t revCap) {
+  if (configRev != nullptr && revCap > 0) configRev[0] = '\0';
   char path[96];
   snprintf(path, sizeof(path), "/v1/devices/%s/config", deviceId_);
   JsonDocument doc;
   Reply r = call("GET", path, String(), timeoutMs, doc);
   if (r != Reply::Ok) return r;
+  copyRev(doc, configRev, revCap);  // also for a config refused below
 
   wp::RideConfig c;
   c.itemId = doc["item_id"] | uint32_t{0};
@@ -163,6 +207,15 @@ Api::Reply Api::getConfig(uint32_t timeoutMs, wp::RideConfig& out) {
   c.settleMs = doc["settle_ms"] | uint16_t{0};
   c.pulses = doc["pulses"] | uint8_t{0};
   c.redemptionInfo = doc["redemption_info"] | uint16_t{0};
+  // The owner's offline limit. Absent (an older hub): the old fixed limit.
+  // Anything but a whole number fails the check below, as 0 to 10 passes it.
+  JsonVariantConst grace = doc["offline_grace_plays"];
+  if (grace.isNull()) {
+    c.offlinePlays = wp::kDefaultOfflinePlays;
+  } else {
+    int32_t plays = grace.is<int32_t>() ? grace.as<int32_t>() : -1;
+    c.offlinePlays = plays >= 0 && plays <= wp::kMaxOfflinePlays ? static_cast<uint8_t>(plays) : 0xFF;
+  }
   const char* why = "";
   if (!wp::validateRideConfig(c, &why)) {
     LOGF("config refused: bad %s", why);

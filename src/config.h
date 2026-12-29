@@ -8,7 +8,7 @@
 
 namespace cfg {
 
-constexpr const char* kFirmwareVersion = "WP2-ESP8266-1.2.1";
+constexpr const char* kFirmwareVersion = "WP2-ESP8266-1.3.0";
 
 // Shown for kBrandMs at every start, after the display's own start-up picture.
 constexpr const char* kBrandName = "Tritech Technology";
@@ -39,14 +39,14 @@ constexpr uint32_t kTapCooldownMs = 2500;  // same card ignored this long after 
 constexpr uint32_t kPlayTimeoutMs = 4000;        // a player is waiting
 constexpr uint32_t kBackgroundTimeoutMs = 2500;  // sync, config: keep the loop responsive
 constexpr uint32_t kHealthIntervalMs = 20000;    // the original pinged about every 20 s
-constexpr uint32_t kConfigIntervalMs = 30UL * 60 * 1000;
+constexpr uint32_t kConfigIntervalMs = 30UL * 60 * 1000;  // also sooner, on a new config_rev
 constexpr uint32_t kSyncSpacingMs = 500;         // between background calls while answered
 constexpr uint32_t kRetryBackoffMaxMs = 60000;
 constexpr uint32_t kIdleQuietMs = 1500;          // no background calls this soon after a tap
 
-// Offline play (known cards only).
+// Offline play (known cards only). Plays per card come from the ride
+// config (offline_grace_plays, RideConfig.h).
 constexpr uint32_t kOfflineMaxAgeS = 24UL * 3600;
-constexpr uint8_t kOfflineMaxPlays = 3;
 constexpr uint32_t kRestartClockStepS = 6UL * 3600;  // counted per restart without the server
 
 // Storage.

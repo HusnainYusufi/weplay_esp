@@ -21,18 +21,28 @@ Terminal* gTerminal = nullptr;
 constexpr uint32_t kBadFrameGraceMs = 300;  // a good frame this soon means the read was fine
 constexpr uint32_t kReadyRefreshMs = 60000;  // keeps the RSSI figure current
 constexpr uint32_t kBootScreenMs = 10000;
-constexpr uint8_t kSetupBoots = 3;           // quick power-ons in a row that open setup
-constexpr uint32_t kBootCountClearMs = 10000;
+constexpr uint32_t kBootCountClearMs = 10000;  // a start this long ago was not a quick one
 constexpr uint8_t kUnansweredBeforeSearch = 3;
 constexpr uint32_t kDiscoverSpacingMs = 60000;
 constexpr uint32_t kDiscoverTimeoutMs = 1500;
-
-const wp::OfflineLimits kOfflineLimits{cfg::kOfflineMaxAgeS, cfg::kOfflineMaxPlays};
 
 // Signed difference: a `now` read before `last` was stamped counts as not
 // due, instead of wrapping to ~49 days.
 bool due(uint32_t now, uint32_t last, uint32_t interval) {
   return static_cast<int32_t>(now - last) >= static_cast<int32_t>(interval);
+}
+
+// Only power-on and reset-pin starts can be someone asking for setup: a
+// crash or a restart after an update must never open setup by itself.
+wp::StartKind startKind() {
+  switch (ESP.getResetInfoPtr()->reason) {
+    case REASON_DEFAULT_RST:
+      return wp::StartKind::PowerOn;
+    case REASON_EXT_SYS_RST:
+      return wp::StartKind::ResetButton;
+    default:
+      return wp::StartKind::Other;
+  }
 }
 
 uint32_t nextBackoff(uint32_t current) {
@@ -82,23 +92,24 @@ void Terminal::begin() {
   LOGF("%s ready", cfg::kFirmwareVersion);
 }
 
-// Setup mode when there is nothing to run on, or when someone has switched
-// the power on and off kSetupBoots times, each within kBootCountClearMs of
-// starting. Only power-on and reset-pin starts count: a crash or a restart
-// after an update must never open setup by itself.
+// Setup mode when there is nothing to run on, or when someone asks for it
+// with quick starts in a row, each within kBootCountClearMs of the last
+// (SetupGate.h): three power cycles open setup for the Wi-Fi only; full
+// setup, where a setup code can give the terminal a new identity, takes
+// three presses of the reset button inside the case.
 void Terminal::enterSetupIfAsked(bool haveSettings) {
-  bool quickStart = false;
+  wp::SetupAccess access = haveSettings ? wp::SetupAccess::None : wp::SetupAccess::Full;
   if (storeOk_) {
-    uint32_t reason = ESP.getResetInfoPtr()->reason;
-    if (reason == REASON_DEFAULT_RST || reason == REASON_EXT_SYS_RST) {
-      quickStart = store_.bumpBootCount() >= kSetupBoots;
-    } else {
-      store_.clearBootCount();
-    }
+    wp::StartCounts counts = store_.loadStartCounts();
+    access = wp::countStart(counts, startKind(), haveSettings);
+    store_.saveStartCounts(counts);
+    LOGF("start reason %u: %u quick starts, %u reset presses",
+         static_cast<unsigned>(ESP.getResetInfoPtr()->reason), static_cast<unsigned>(counts.starts),
+         static_cast<unsigned>(counts.resets));
   }
-  if (haveSettings && !quickStart) return;
+  if (access == wp::SetupAccess::None) return;
   if (storeOk_) store_.clearBootCount();
-  SetupMode setup(hmi_, store_, haveSettings ? &settings_ : nullptr);
+  SetupMode setup(hmi_, store_, haveSettings ? &settings_ : nullptr, access == wp::SetupAccess::Full);
   setup.run();  // ends in a restart
 }
 
@@ -209,6 +220,10 @@ Outcome Terminal::authorize(const CardId& card, uint32_t& removeAfterRideSeq) {
 Outcome Terminal::settleOnline(TxnRecord& record, const Api::PlayReply& reply,
                                uint32_t& removeAfterRideSeq) {
   cacheOnlineResult(record.card, reply);
+  // The price on screen is one the ride no longer has (nothing was
+  // charged): fetch the config now, so the next tap shows the right one. A
+  // failed fetch retries at the usual pace.
+  if (reply.result.code == wp::PlayResult::PriceNotAvailable) configDue_ = true;
   if (wp::givesRide(reply.result.code)) {
     // The server has the play. Mark it so a power cut during the ride does
     // not void it at the next boot; drop it once the ride has been given.
@@ -225,9 +240,11 @@ Outcome Terminal::settleOnline(TxnRecord& record, const Api::PlayReply& reply,
 Outcome Terminal::settleOffline(TxnRecord& record, bool recordWritten) {
   wp::CardEntry entry;
   bool known = store_.findCard(record.card, entry);
+  // The owner's limit (offline_grace_plays); 0: no offline play at all.
+  const wp::OfflineLimits limits{cfg::kOfflineMaxAgeS, config_.offlinePlays};
   wp::OfflineDecision decision =
       wp::decideOffline(known ? &entry : nullptr, config_.priceMinor, clock_.valid(),
-                        clock_.now(millis()), kOfflineLimits);
+                        clock_.now(millis()), limits);
   // A ride the server has paused or closed is not sold offline either.
   if (decision == wp::OfflineDecision::Approve && config_.status != wp::RideConfig::kStatusReady) {
     decision = wp::OfflineDecision::NotEligible;
@@ -283,7 +300,10 @@ void Terminal::cacheOnlineResult(const CardId& card, const Api::PlayReply& reply
       store_.removeCard(card);
       return;
     default:
-      return;  // about this ride, not the card
+      // About this ride, not the card; but a card the server says may not
+      // play offline comes off the offline list whatever the reply.
+      if (!reply.offlineEligible) store_.removeCard(card);
+      return;
   }
 }
 
@@ -423,9 +443,14 @@ void Terminal::background(uint32_t now) {
   // One call per pass, most urgent first. answered = the server replied.
   bool answered;
   if (needTime_ || due(now, lastContactMs_, cfg::kHealthIntervalMs)) {
-    Api::Reply r = api_.getTime(cfg::kBackgroundTimeoutMs);
+    char rev[wp::ConfigRev::kLen + 1];
+    Api::Reply r = api_.getTime(cfg::kBackgroundTimeoutMs, nullptr, 0, rev, sizeof(rev));
     noteReply(r);
-    if (r == Api::Reply::Ok) needTime_ = false;
+    if (r == Api::Reply::Ok) {
+      needTime_ = false;
+      // The settings changed in the portal since the last fetch.
+      if (configRev_.onTime(rev)) configDue_ = true;
+    }
     answered = r == Api::Reply::Ok;
   } else if (configDue_ || due(now, lastConfigMs_, cfg::kConfigIntervalMs)) {
     answered = refreshConfig();
@@ -493,11 +518,15 @@ bool Terminal::syncOne() {
 
 bool Terminal::refreshConfig() {
   wp::RideConfig fresh;
-  Api::Reply r = api_.getConfig(cfg::kBackgroundTimeoutMs, fresh);
+  char rev[wp::ConfigRev::kLen + 1];
+  Api::Reply r = api_.getConfig(cfg::kBackgroundTimeoutMs, fresh, rev, sizeof(rev));
   noteReply(r);
-  if (r != Api::Reply::Ok && r != Api::Reply::Rejected) return false;
+  if (r != Api::Reply::Ok && r != Api::Reply::Rejected) return false;  // retried after the backoff
   lastConfigMs_ = millis();
   configDue_ = false;
+  // Refused (invalid, or no ride yet) counts too: not fetched again until
+  // its revision changes or the 30 minutes are up.
+  configRev_.onFetched(rev);
   if (r != Api::Reply::Ok) return true;  // invalid config: keep running the one we have
 
   uint8_t a[wp::kRideConfigSize];

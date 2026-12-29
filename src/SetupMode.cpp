@@ -6,6 +6,7 @@
 #include <ESP8266WebServer.h>
 #include <ESP8266WiFi.h>
 #include <bearssl/bearssl.h>
+#include <new>
 
 #include "Api.h"
 #include "Discovery.h"
@@ -24,6 +25,8 @@ constexpr uint32_t kRestartAfterMs = 8000;  // lets the phone show the result fi
 constexpr size_t kMaxReplyBytes = 1024;
 constexpr uint8_t kMaxNetworks = 20;
 const IPAddress kApIp(192, 168, 4, 1);
+const char kNeedsFullSetup[] =
+    "A setup code needs full setup: open the case and press the reset button 3 times.";
 
 enum class Step : uint8_t { Form, Joining, Finding, Claiming, Done, Failed };
 
@@ -45,9 +48,10 @@ struct Context {
   Hmi* hmi = nullptr;
   Store* store = nullptr;
   const wp::Settings* current = nullptr;
+  bool full = false;  // a setup code may be used
   ESP8266WebServer* server = nullptr;
   char apName[24] = {};
-  char apPass[11] = {};
+  char apPass[wp::kSetupPassLen + 1] = {};
   char networks[kMaxNetworks][wp::Settings::kSsidLen] = {};
   uint8_t networkCount = 0;
   bool scanning = false;
@@ -73,11 +77,9 @@ void showLines(const char* a, const char* b, const char* c) {
   ctx.hmi->showScreen(s, "");
 }
 
-void showJoinInfo() {
-  char pass[24];
-  snprintf(pass, sizeof(pass), "Pass %s", ctx.apPass);
-  showLines(ctx.apName, pass, "192.168.4.1");
-}
+// Network, password, address. The password alone fills the line that
+// "Pass " and 10 characters did (makeSetupPassword).
+void showJoinInfo() { showLines(ctx.apName, ctx.apPass, "192.168.4.1"); }
 
 void setStep(Step step, const char* message) {
   ctx.job.step = step;
@@ -101,8 +103,16 @@ void setStep(Step step, const char* message) {
 }
 
 // ---- crypto -------------------------------------------------------------
+//
+// The terminal has a 4 KB stack, shared with the Wi-Fi interrupts. BearSSL's
+// m15 X25519 took 2.6 KB of it and, inlined into the setup loop, the helpers
+// and buffers here 1.8 KB more: the stack overran, wrote over what the core
+// needs to pause, and the watchdog restarted the terminal in "Getting the
+// key". So: the i15 X25519, which needs 0.8 KB, the helpers out of line, and
+// a claim's buffers on the heap (Exchange).
 
-void hmacSha256(uint8_t out[32], const uint8_t* key, size_t keyLen, const char* data, size_t len) {
+[[gnu::noinline]] void hmacSha256(uint8_t out[32], const uint8_t* key, size_t keyLen, const char* data,
+                                  size_t len) {
   br_hmac_key_context kc;
   br_hmac_context hc;
   br_hmac_key_init(&kc, &br_sha256_vtable, key, keyLen);
@@ -112,7 +122,7 @@ void hmacSha256(uint8_t out[32], const uint8_t* key, size_t keyLen, const char* 
 }
 
 // PBKDF2-HMAC-SHA256 with one 32-byte output block.
-void setupSecret(uint8_t out[32], const char* code) {
+[[gnu::noinline]] void setupSecret(uint8_t out[32], const char* code) {
   br_hmac_key_context kc;
   br_hmac_context hc;
   br_hmac_key_init(&kc, &br_sha256_vtable, code, strlen(code));
@@ -134,9 +144,11 @@ void setupSecret(uint8_t out[32], const char* code) {
 }
 
 // point <- scalar * point (X25519). point is a little-endian u-coordinate.
-bool x25519(uint8_t point[32], const uint8_t scalar[32]) {
-  const br_ec_impl* ec = &br_ec_c25519_m15;
-  if (ec->mul(point, 32, scalar, 32, BR_EC_curve25519) == 0) return false;
+[[gnu::noinline]] bool x25519(uint8_t point[32], const uint8_t scalar[32]) {
+  const uint32_t startMs = millis();
+  uint32_t done = br_ec_c25519_i15.mul(point, 32, scalar, 32, BR_EC_curve25519);
+  LOGF("setup: X25519 took %lu ms", static_cast<unsigned long>(millis() - startMs));
+  if (done == 0) return false;
   uint8_t any = 0;
   for (uint8_t i = 0; i < 32; ++i) any |= point[i];
   return any != 0;  // all zero: a low-order point was sent
@@ -144,119 +156,118 @@ bool x25519(uint8_t point[32], const uint8_t scalar[32]) {
 
 // ---- the work, once the form is sent ----------------------------------
 
-// Swaps the setup code for this terminal's identity and key at one of the
-// addresses that answered the search. Fills the settings' deviceId and key
-// and returns nullptr, or returns what went wrong. Only the real hub can
-// answer with a reply keyed by the setup code.
-const char* claim(wp::Settings& out, const HubAddress& at) {
-  uint8_t secret[32];
-  setupSecret(secret, ctx.job.code);
+const char kNoKey[] = "The terminal could not make a key. Try again.";
 
-  uint8_t scalar[32];
-  ESP.random(scalar, sizeof(scalar));
-  size_t glen = 0;
-  const unsigned char* g = br_ec_c25519_m15.generator(BR_EC_curve25519, &glen);
+// What a claim works with: on the heap, for the stack's sake (see crypto).
+struct Exchange {
+  wp::Settings settings;  // the identity and key, once a hub gives them
+  uint8_t secret[32];     // from the setup code
+  uint8_t scalar[32];     // this try's X25519 private key
   uint8_t tapperPub[32];
-  memcpy(tapperPub, g, sizeof(tapperPub));
-  char tapperHex[65];
-  bool ok = glen == 32 && x25519(tapperPub, scalar);
-  wp::toHex(tapperHex, tapperPub, sizeof(tapperPub));
-
-  char text[200];
+  uint8_t hubPub[32];  // then the shared secret
+  uint8_t box[32];
   uint8_t mac[32];
+  char tapperHex[65];
+  char hubHex[65];
   char macHex[65];
-  size_t n = wp::setupRequestToSign(text, sizeof(text), tapperHex);
-  hmacSha256(mac, secret, sizeof(secret), text, n);
-  wp::toHex(macHex, mac, sizeof(mac));
+  char text[wp::kSetupTextCap];
+};
 
+// The claim's JSON, signed with the setup code's secret.
+[[gnu::noinline]] String requestBody(Exchange& x) {
+  size_t n = wp::setupRequestToSign(x.text, sizeof(x.text), x.tapperHex);
+  hmacSha256(x.mac, x.secret, sizeof(x.secret), x.text, n);
+  wp::toHex(x.macHex, x.mac, sizeof(x.mac));
   JsonDocument req;
   req["version"] = 1;
-  req["tapper_pub"] = tapperHex;
-  req["mac"] = macHex;
+  req["tapper_pub"] = x.tapperHex;
+  req["mac"] = x.macHex;
   String body;
   serializeJson(req, body);
+  return body;
+}
 
-  int status = 0;
-  String payload;
-  if (ok) {
-    WiFiClient client;
-    HTTPClient http;
-    http.setTimeout(kClaimTimeoutMs);
-    http.setReuse(false);
-    IPAddress hub(at.ip[0], at.ip[1], at.ip[2], at.ip[3]);
-    if (http.begin(client, hub.toString(), at.port, "/v1/setup")) {
-      http.addHeader("Content-Type", "application/json");
-      status = http.POST(body);
-      if (status > 0 && http.getSize() <= static_cast<int>(kMaxReplyBytes)) payload = http.getString();
-      http.end();
-    }
-  }
+// Sends the claim. Returns the HTTP status (0 or less: no answer) and fills
+// payload when the answer is small enough to read.
+[[gnu::noinline]] int postClaim(const HubAddress& at, const String& body, String& payload) {
+  WiFiClient client;
+  HTTPClient http;
+  http.setTimeout(kClaimTimeoutMs);
+  http.setReuse(false);
+  IPAddress hub(at.ip[0], at.ip[1], at.ip[2], at.ip[3]);
+  if (!http.begin(client, hub.toString(), at.port, "/v1/setup")) return 0;
+  http.addHeader("Content-Type", "application/json");
+  int status = http.POST(body);
+  // Too big or cut short leaves payload empty: "an unexpected answer".
+  if (status > 0 && !readBody(http, client, payload, kMaxReplyBytes, kClaimTimeoutMs)) payload = String();
+  http.end();
+  return status;
+}
 
-  const char* failure = nullptr;
-  if (!ok) {
-    failure = "The terminal could not make a key. Try again.";
-  } else if (status <= 0) {
-    failure = "The hub did not answer. Check the hub PC is on and try again.";
-  } else if (status == 403 || status == 401) {
-    failure = "The hub did not accept that setup code. Check it, or make a new one in the portal.";
-  } else if (status == 404) {
-    failure = "That hub cannot set up terminals yet. Update the hub, then try again.";
-  } else if (status == 429) {
-    failure = "Too many tries. Wait a minute, then try again.";
-  } else if (status == 503) {
-    failure = "The hub has not reached the cloud yet. Check its internet, then try again.";
-  } else if (status != 200 || payload.length() > kMaxReplyBytes) {
-    failure = "The hub gave an unexpected answer. Try again.";
-  }
-
+// Takes the hub's answer only if its mac is the one keyed by the setup code.
+// Fills x.hubHex, x.hubPub, x.box and x.settings.deviceId, or returns what
+// went wrong.
+[[gnu::noinline]] const char* readReply(Exchange& x, const String& payload) {
   JsonDocument reply;
-  const char* deviceId = "";
-  const char* hubHex = "";
-  const char* boxHex = "";
-  const char* replyMacHex = "";
-  if (failure == nullptr) {
-    if (deserializeJson(reply, payload) != DeserializationError::Ok) {
-      failure = "The hub gave an unexpected answer. Try again.";
-    } else {
-      deviceId = reply["device_id"] | "";
-      hubHex = reply["hub_pub"] | "";
-      boxHex = reply["key_box"] | "";
-      replyMacHex = reply["mac"] | "";
-    }
+  if (deserializeJson(reply, payload) != DeserializationError::Ok) {
+    return "The hub gave an unexpected answer. Try again.";
+  }
+  const char* deviceId = reply["device_id"] | "";
+  const char* hubHex = reply["hub_pub"] | "";
+  const char* boxHex = reply["key_box"] | "";
+  const char* replyMacHex = reply["mac"] | "";
+  size_t n = wp::setupReplyToSign(x.text, sizeof(x.text), x.tapperHex, hubHex, deviceId, boxHex);
+  if (n > 0) {
+    hmacSha256(x.mac, x.secret, sizeof(x.secret), x.text, n);
+    wp::toHex(x.macHex, x.mac, sizeof(x.mac));  // what the reply's mac must be
+  }
+  bool genuine = n > 0 && strlen(replyMacHex) == 64 &&
+                 wp::constantTimeEqual(x.macHex, replyMacHex, 64);
+  if (!genuine || !wp::validDeviceId(deviceId) || !wp::fromHex(x.hubPub, sizeof(x.hubPub), hubHex) ||
+      !wp::fromHex(x.box, sizeof(x.box), boxHex)) {
+    return "The answer did not come from your hub. Try again.";
+  }
+  wp::copyText(x.hubHex, sizeof(x.hubHex), hubHex);  // fromHex took exactly 64 digits
+  wp::copyText(x.settings.deviceId, sizeof(x.settings.deviceId), deviceId);
+  return nullptr;
+}
+
+// Swaps the setup code for this terminal's identity and key at one of the
+// addresses that answered the search. x.secret must hold the code's secret.
+// Fills x.settings' deviceId and key and returns nullptr, or returns what
+// went wrong. Only the real hub can answer with a reply keyed by the code.
+// Keeps its own frame small: the X25519 runs on top of it.
+[[gnu::noinline]] const char* claim(Exchange& x, const HubAddress& at) {
+  ESP.random(x.scalar, sizeof(x.scalar));  // a new key pair for each try
+  size_t glen = 0;
+  const unsigned char* g = br_ec_c25519_i15.generator(BR_EC_curve25519, &glen);
+  if (glen != sizeof(x.tapperPub)) return kNoKey;
+  memcpy_P(x.tapperPub, g, sizeof(x.tapperPub));  // g is in flash: byte reads there fault
+  if (!x25519(x.tapperPub, x.scalar)) return kNoKey;
+  wp::toHex(x.tapperHex, x.tapperPub, sizeof(x.tapperPub));
+
+  String payload;
+  int status = postClaim(at, requestBody(x), payload);
+  if (status <= 0) return "The hub did not answer. Check the hub PC is on and try again.";
+  if (status == 403 || status == 401) {
+    return "The hub did not accept that setup code. Check it, or make a new one in the portal.";
+  }
+  if (status == 404) return "That hub cannot set up terminals yet. Update the hub, then try again.";
+  if (status == 429) return "Too many tries. Wait a minute, then try again.";
+  if (status == 503) return "The hub has not reached the cloud yet. Check its internet, then try again.";
+  if (status != 200 || payload.length() > kMaxReplyBytes) {
+    return "The hub gave an unexpected answer. Try again.";
   }
 
-  uint8_t hubPub[32];
-  uint8_t box[32];
-  if (failure == nullptr) {
-    char expectHex[65];
-    n = wp::setupReplyToSign(text, sizeof(text), tapperHex, hubHex, deviceId, boxHex);
-    if (n > 0) {
-      hmacSha256(mac, secret, sizeof(secret), text, n);
-      wp::toHex(expectHex, mac, sizeof(mac));
-    }
-    bool genuine = n > 0 && strlen(replyMacHex) == 64 &&
-                   wp::constantTimeEqual(expectHex, replyMacHex, 64);
-    if (!genuine || !wp::validDeviceId(deviceId) || !wp::fromHex(hubPub, sizeof(hubPub), hubHex) ||
-        !wp::fromHex(box, sizeof(box), boxHex)) {
-      failure = "The answer did not come from your hub. Try again.";
-    } else if (!x25519(hubPub, scalar)) {
-      failure = "The hub sent a bad key. Try again.";
-    }
-  }
+  const char* failure = readReply(x, payload);
+  if (failure != nullptr) return failure;
+  if (!x25519(x.hubPub, x.scalar)) return "The hub sent a bad key. Try again.";
 
-  if (failure == nullptr) {
-    // hubPub now holds the shared secret.
-    uint8_t pad[32];
-    n = wp::setupPadToSign(text, sizeof(text), tapperHex, hubHex);
-    hmacSha256(pad, hubPub, sizeof(hubPub), text, n);
-    for (uint8_t i = 0; i < 32; ++i) out.key[i] = box[i] ^ pad[i];
-    wp::copyText(out.deviceId, sizeof(out.deviceId), deviceId);
-    wipe(pad, sizeof(pad));
-  }
-  wipe(secret, sizeof(secret));
-  wipe(scalar, sizeof(scalar));
-  wipe(hubPub, sizeof(hubPub));
-  return failure;
+  // hubPub now holds the shared secret; mac becomes the pad.
+  size_t n = wp::setupPadToSign(x.text, sizeof(x.text), x.tapperHex, x.hubHex);
+  hmacSha256(x.mac, x.hubPub, sizeof(x.hubPub), x.text, n);
+  for (uint8_t i = 0; i < 32; ++i) x.settings.key[i] = x.box[i] ^ x.mac[i];
+  return nullptr;
 }
 
 void fail(const char* message) {
@@ -298,6 +309,55 @@ void finish(wp::Settings& settings) {
   ctx.doneMs = millis();
 }
 
+// Same identity and key, new Wi-Fi or hub address: keeps an address only if
+// the hub answers it signed with the key the terminal already has.
+[[gnu::noinline]] void keepIdentity() {
+  Job& job = ctx.job;
+  wp::Clock clock;
+  Api api(clock);
+  api.begin(*ctx.current);
+  for (size_t i = 0; i < job.hubCount; ++i) {
+    HubAddress addr = job.hubs[i];
+    if (!proveHub(api, addr, kClaimTimeoutMs)) continue;
+    memcpy(job.hubIp, addr.ip, sizeof(job.hubIp));
+    job.hubPort = addr.port;
+    wp::Settings settings = *ctx.current;
+    finish(settings);
+    wipe(&settings, sizeof(settings));
+    return;
+  }
+  fail(ctx.full ? "No hub on this Wi-Fi knows this terminal. Use a setup code from the portal."
+                : "No hub on this Wi-Fi knows this terminal. A setup code needs full setup (below).");
+}
+
+// Swaps the setup code for an identity and key at the first address that
+// gives them.
+[[gnu::noinline]] void claimAny() {
+  Job& job = ctx.job;
+  Exchange* x = new (std::nothrow) Exchange();
+  if (x == nullptr) {
+    fail(kNoKey);
+    return;
+  }
+  setupSecret(x->secret, job.code);  // once for every address: it takes a while
+  const char* failure = "No hub answered. Try again.";
+  for (size_t i = 0; i < job.hubCount; ++i) {
+    failure = claim(*x, job.hubs[i]);
+    if (failure != nullptr) continue;
+    memcpy(job.hubIp, job.hubs[i].ip, sizeof(job.hubIp));
+    job.hubPort = job.hubs[i].port;
+    break;
+  }
+  LOGF("setup: stack never below %lu bytes free", static_cast<unsigned long>(ESP.getFreeContStack()));
+  if (failure == nullptr) {
+    finish(x->settings);
+  } else {
+    fail(failure);
+  }
+  wipe(x, sizeof(*x));
+  delete x;
+}
+
 void stepJob() {
   Job& job = ctx.job;
   uint32_t elapsed = millis() - job.stepStartMs;
@@ -321,45 +381,19 @@ void stepJob() {
         return;
       }
       if (job.code[0] == '\0') {
-        // Same identity and key, new Wi-Fi or hub address: keep an address
-        // only if the hub answers it signed with the key we already have.
-        wp::Clock clock;
-        Api api(clock);
-        api.begin(*ctx.current);
-        for (size_t i = 0; i < job.hubCount; ++i) {
-          HubAddress addr = job.hubs[i];
-          if (!proveHub(api, addr, kClaimTimeoutMs)) continue;
-          memcpy(job.hubIp, addr.ip, sizeof(job.hubIp));
-          job.hubPort = addr.port;
-          wp::Settings settings = *ctx.current;
-          finish(settings);
-          wipe(&settings, sizeof(settings));
-          return;
-        }
-        fail("No hub on this Wi-Fi knows this terminal. Use a setup code from the portal.");
+        keepIdentity();
+        return;
+      }
+      if (!ctx.full) {  // handleSetup refuses this already
+        fail(kNeedsFullSetup);
         return;
       }
       setStep(Step::Claiming, "Getting the key");
       return;
     }
-    case Step::Claiming: {
-      wp::Settings settings;
-      const char* failure = "No hub answered. Try again.";
-      for (size_t i = 0; i < job.hubCount; ++i) {
-        failure = claim(settings, job.hubs[i]);
-        if (failure != nullptr) continue;
-        memcpy(job.hubIp, job.hubs[i].ip, sizeof(job.hubIp));
-        job.hubPort = job.hubs[i].port;
-        break;
-      }
-      if (failure == nullptr) {
-        finish(settings);
-      } else {
-        fail(failure);
-      }
-      wipe(&settings, sizeof(settings));
+    case Step::Claiming:
+      claimAny();
       return;
-    }
     default:
       return;
   }
@@ -474,7 +508,9 @@ void handleRoot() {
   if (ctx.current != nullptr) {
     body += F("<p>This terminal is set up as <b>");
     appendEscaped(body, ctx.current->deviceId);
-    body += F("</b>. Leave the setup code empty to keep that and only change the Wi-Fi.</p>");
+    body += ctx.full ? F("</b>. Leave the setup code empty to keep that and only change the Wi-Fi.</p>")
+                     : F("</b>. Here you can change its Wi-Fi. It keeps that identity, and works only "
+                         "with a hub that knows it.</p>");
   }
   body += F("<form method=post action=/setup><label for=ssid>Site Wi-Fi</label><select id=ssid name=ssid>");
   for (uint8_t i = 0; i < ctx.networkCount; ++i) {
@@ -488,11 +524,18 @@ void handleRoot() {
   body += ctx.scanning ? F("Looking for networks&hellip; ") : F("");
   body += F("<a href='/?rescan=1'>Look again</a></small>"
             "<label for=pass>Wi-Fi password</label>"
-            "<input id=pass name=pass type=password maxlength=64 autocomplete=off>"
-            "<label for=code>Setup code</label>"
-            "<input id=code name=code inputmode=numeric autocomplete=off placeholder='1234 5678 9012 3456'>"
-            "<small>From the portal: Terminals, then this terminal. Each code works once.</small>"
-            "<button>Set up</button></form>");
+            "<input id=pass name=pass type=password maxlength=64 autocomplete=off>");
+  if (ctx.full) {
+    body += F("<label for=code>Setup code</label>"
+              "<input id=code name=code inputmode=numeric autocomplete=off placeholder='1234 5678 9012 3456'>"
+              "<small>From the portal: Terminals, then this terminal. Each code works once.</small>"
+              "<button>Set up</button></form>");
+  } else {
+    body += F("<button>Change the Wi-Fi</button></form>"
+              "<div class=note>To set this terminal up with a setup code from the portal (a new identity, "
+              "for example after moving it to another ride), open its case and press the reset button on "
+              "the board 3 times, about 2 seconds apart. The full setup page then opens.</div>");
+  }
   if (ctx.current != nullptr) {
     body += F("<form method=post action=/leave><button style='background:#eee'>Leave setup, change nothing</button></form>");
   }
@@ -524,6 +567,8 @@ void handleSetup() {
     problem = "Choose the site Wi-Fi network.";
   } else if (pass.length() != 0 && (pass.length() < 8 || pass.length() >= wp::Settings::kPassLen)) {
     problem = "A Wi-Fi password has 8 to 63 characters.";
+  } else if (code.length() != 0 && !ctx.full) {
+    problem = kNeedsFullSetup;
   } else if (code.length() == 0 && ctx.current == nullptr) {
     problem = "Enter the setup code from the portal.";
   } else if (code.length() != 0 && !wp::normalizeSetupCode(job.code, code.c_str())) {
@@ -566,30 +611,33 @@ void handleOther() {
   ctx.server->send(404, F("text/plain"), F("Not found"));
 }
 
+// With the radio on, ESP.random() draws on RF noise: 13 characters from 30
+// easy-to-read ones, 63.8 bits (makeSetupPassword). Out of line: run()'s
+// frame stays under everything setup does.
+[[gnu::noinline]] void makeApPass() {
+  uint32_t random[wp::kSetupPassLen];
+  for (uint32_t& r : random) r = ESP.random();
+  wp::makeSetupPassword(ctx.apPass, random);
+  wipe(random, sizeof(random));
+}
+
 }  // namespace
 
-SetupMode::SetupMode(Hmi& hmi, Store& store, const wp::Settings* current)
-    : hmi_(hmi), store_(store), current_(current) {}
+SetupMode::SetupMode(Hmi& hmi, Store& store, const wp::Settings* current, bool full)
+    : hmi_(hmi), store_(store), current_(current), full_(full || current == nullptr) {}
 
 void SetupMode::run() {
   ctx.hmi = &hmi_;
   ctx.store = &store_;
   ctx.current = current_;
+  ctx.full = full_;
 
   snprintf(ctx.apName, sizeof(ctx.apName), "Weplay-Setup-%04X",
            static_cast<unsigned>(ESP.getChipId() & 0xFFFF));
 
   WiFi.persistent(false);
   WiFi.mode(WIFI_AP_STA);
-  // With the radio on, ESP.random() draws on RF noise. 10 characters from
-  // 30 easy-to-read ones: 49 bits, beyond guessing in the minutes that
-  // setup stays open. Ten, without the wide M and W, so "Pass " and the
-  // password fit the display's line in full.
-  static const char kAlphabet[] = "23456789ABCDEFGHJKLNPQRSTUVXYZ";
-  for (size_t i = 0; i + 1 < sizeof(ctx.apPass); ++i) {
-    ctx.apPass[i] = kAlphabet[ESP.random() % (sizeof(kAlphabet) - 1)];
-  }
-  ctx.apPass[sizeof(ctx.apPass) - 1] = '\0';
+  makeApPass();
   WiFi.disconnect();
   collectScan(WiFi.scanNetworks());
   WiFi.softAPConfig(kApIp, kApIp, IPAddress(255, 255, 255, 0));
@@ -608,7 +656,7 @@ void SetupMode::run() {
   server.begin();
 
   setStep(Step::Form, "Waiting for a phone");
-  LOGF("setup mode: %s", ctx.apName);
+  LOGF("setup mode: %s, %s", ctx.apName, ctx.full ? "full" : "Wi-Fi only");
   const uint32_t startMs = millis();
   for (;;) {
     dns.processNextRequest();

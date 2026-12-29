@@ -91,6 +91,11 @@ bool normalizeSetupCode(char out[kSetupCodeDigits + 1], const char* typed) {
   return n == kSetupCodeDigits;
 }
 
+void makeSetupPassword(char out[kSetupPassLen + 1], const uint32_t random[kSetupPassLen]) {
+  for (size_t i = 0; i < kSetupPassLen; ++i) out[i] = kSetupPassAlphabet[random[i] % kSetupPassAlphabetLen];
+  out[kSetupPassLen] = '\0';
+}
+
 size_t setupRequestToSign(char* out, size_t cap, const char* tapperPubHex) {
   return fitted(snprintf(out, cap, "SETUP1\n%s", tapperPubHex), cap);
 }

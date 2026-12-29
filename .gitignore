@@ -1,3 +1,9 @@
 .pio/
 .vscode/
 include/secrets.h
+# Private keys never belong here (docs/FIRMWARE_SIGNING.md). The public
+# key, keys/firmware-public.pem, is meant to be committed.
+*.key
+*private*.pem
+keys/*
+!keys/firmware-public.pem

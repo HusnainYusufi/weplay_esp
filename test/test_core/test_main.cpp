@@ -5,6 +5,7 @@
 #include "CardFrame.h"
 #include "Clock.h"
 #include "Codec.h"
+#include "ConfigRev.h"
 #include "OfflinePolicy.h"
 #include "Plans.h"
 #include "Protocol.h"
@@ -12,6 +13,7 @@
 #include "Records.h"
 #include "RideConfig.h"
 #include "Settings.h"
+#include "SetupGate.h"
 #include "TapGate.h"
 #include "Text.h"
 
@@ -181,6 +183,33 @@ void test_offline_clock_behind_entry_counts_as_fresh() {
                     static_cast<int>(decideOffline(&e, 100, true, 4000, lim)));
 }
 
+// The owner's offline_grace_plays is the per-card limit: 0 turns offline
+// play off, 10 allows ten plays before the card must be seen online.
+void test_offline_limit_from_config() {
+  RideConfig config = validConfig();
+  TEST_ASSERT_EQUAL_UINT8(3, config.offlinePlays);  // a hub that does not send it
+
+  CardEntry e;
+  e.balanceMinor = 1000000;
+  e.onlineEpoch = 1000;
+  e.offlineEligible = true;
+
+  config.offlinePlays = 0;
+  OfflineLimits off{24 * 3600, config.offlinePlays};
+  TEST_ASSERT_EQUAL(static_cast<int>(OfflineDecision::PlayLimit),
+                    static_cast<int>(decideOffline(&e, 100, true, 2000, off)));
+
+  config.offlinePlays = 10;
+  OfflineLimits ten{24 * 3600, config.offlinePlays};
+  for (int i = 0; i < 10; ++i) {
+    TEST_ASSERT_EQUAL(static_cast<int>(OfflineDecision::Approve),
+                      static_cast<int>(decideOffline(&e, 100, true, 2000, ten)));
+    applyOfflinePlay(e, 100);
+  }
+  TEST_ASSERT_EQUAL(static_cast<int>(OfflineDecision::PlayLimit),
+                    static_cast<int>(decideOffline(&e, 100, true, 2000, ten)));
+}
+
 // ---- records ---------------------------------------------------------------
 
 void test_txn_roundtrip_and_crc() {
@@ -267,6 +296,14 @@ void test_ride_config_validation() {
   bad = c;
   bad.pulsePin2 = kNoPin;  // a single coin line is allowed
   TEST_ASSERT_TRUE(validateRideConfig(bad, &why));
+  bad = c;
+  bad.offlinePlays = 0;
+  TEST_ASSERT_TRUE(validateRideConfig(bad, &why));
+  bad.offlinePlays = kMaxOfflinePlays;
+  TEST_ASSERT_TRUE(validateRideConfig(bad, &why));
+  bad.offlinePlays = kMaxOfflinePlays + 1;
+  TEST_ASSERT_FALSE(validateRideConfig(bad, &why));
+  TEST_ASSERT_EQUAL_STRING("offline_grace_plays", why);
 }
 
 void test_ride_config_roundtrip() {
@@ -280,6 +317,55 @@ void test_ride_config_roundtrip() {
   TEST_ASSERT_EQUAL_INT32(15000, out.priceMinor);
   TEST_ASSERT_EQUAL_UINT16(kRedemptionTicketRide, out.redemptionInfo);
   TEST_ASSERT_EQUAL_UINT8(14, out.pulsePin1);
+  TEST_ASSERT_EQUAL_UINT8(kDefaultOfflinePlays, out.offlinePlays);
+
+  c.offlinePlays = 0;
+  encodeRideConfig(c, buf, sizeof(buf));
+  TEST_ASSERT_TRUE(decodeRideConfig(buf, sizeof(buf), out));
+  TEST_ASSERT_EQUAL_UINT8(0, out.offlinePlays);
+  c.offlinePlays = 7;
+  encodeRideConfig(c, buf, sizeof(buf));
+  TEST_ASSERT_TRUE(decodeRideConfig(buf, sizeof(buf), out));
+  TEST_ASSERT_EQUAL_UINT8(7, out.offlinePlays);
+  TEST_ASSERT_FALSE(decodeRideConfig(buf, sizeof(buf) - 1, out));
+  TEST_ASSERT_EQUAL_UINT(0, encodeRideConfig(c, buf, sizeof(buf) - 1));
+}
+
+// A config saved by firmware before 1.3.0 (version 1, no offline limit)
+// still loads after the update, with the limit terminals always had.
+void test_ride_config_v1_record_still_loads() {
+  RideConfig c = validConfig();
+  uint8_t v1[kRideConfigSizeV1];
+  ByteWriter w(v1, sizeof(v1));
+  w.u8(1);
+  w.u32(c.itemId);
+  w.u8(c.status);
+  w.text(c.gameName, sizeof(c.gameName));
+  w.text(c.unit, sizeof(c.unit));
+  w.i32(c.priceMinor);
+  w.u8(c.pulsePin1);
+  w.u8(c.pulsePin2);
+  w.u16(c.pulseMs);
+  w.u16(c.settleMs);
+  w.u8(c.pulses);
+  w.u16(kRedemptionTicketRide);
+  TEST_ASSERT_EQUAL_UINT(kRideConfigSizeV1, w.finishWithCrc());
+
+  RideConfig out;
+  out.offlinePlays = 9;
+  TEST_ASSERT_TRUE(decodeRideConfig(v1, sizeof(v1), out));
+  TEST_ASSERT_EQUAL_STRING("Bumper Cars", out.gameName);
+  TEST_ASSERT_EQUAL_INT32(15000, out.priceMinor);
+  TEST_ASSERT_EQUAL_UINT16(kRedemptionTicketRide, out.redemptionInfo);
+  TEST_ASSERT_EQUAL_UINT8(kDefaultOfflinePlays, out.offlinePlays);
+
+  // A version 1 record must have version 1's length.
+  uint8_t longer[kRideConfigSize];
+  ByteWriter w2(longer, sizeof(longer));
+  for (size_t i = 0; i < kRideConfigSizeV1 - 4; ++i) w2.u8(v1[i]);
+  w2.u8(kDefaultOfflinePlays);
+  TEST_ASSERT_EQUAL_UINT(kRideConfigSize, w2.finishWithCrc());
+  TEST_ASSERT_FALSE(decodeRideConfig(longer, sizeof(longer), out));
 }
 
 // ---- pulse train -----------------------------------------------------------
@@ -551,6 +637,166 @@ void test_setup_protocol() {
   setupReplyToSign(out, sizeof(out), "aa", "bb", "ride-01", "cc");
   TEST_ASSERT_EQUAL_STRING("SETUP1-REPLY\naa\nbb\nride-01\ncc", out);
   TEST_ASSERT_EQUAL(0, setupReplyToSign(out, 8, "aa", "bb", "ride-01", "cc"));
+
+  // Real lengths: 64-digit keys and box, the longest device id. The first
+  // terminal set up was turned away when this did not fit in 200 bytes.
+  char hex[65];
+  memset(hex, 'a', 64);
+  hex[64] = '\0';
+  char big[kSetupTextCap];
+  TEST_ASSERT_EQUAL(kSetupTextCap - 1, setupReplyToSign(big, sizeof(big), hex, hex, hex, hex));
+  TEST_ASSERT_EQUAL(0, setupReplyToSign(big, sizeof(big) - 1, hex, hex, hex, hex));
+  TEST_ASSERT_TRUE(setupPadToSign(big, sizeof(big), hex, hex) > 0);
+  TEST_ASSERT_TRUE(setupRequestToSign(big, sizeof(big), hex) > 0);
+}
+
+// ---- setup access ----------------------------------------------------------
+
+void test_setup_gate_power_cycles_open_wifi_only() {
+  StartCounts n;
+  TEST_ASSERT_EQUAL(static_cast<int>(SetupAccess::None),
+                    static_cast<int>(countStart(n, StartKind::PowerOn, true)));
+  TEST_ASSERT_EQUAL(static_cast<int>(SetupAccess::None),
+                    static_cast<int>(countStart(n, StartKind::PowerOn, true)));
+  TEST_ASSERT_EQUAL(static_cast<int>(SetupAccess::WifiOnly),
+                    static_cast<int>(countStart(n, StartKind::PowerOn, true)));
+  // Any more power cycles still only reach Wi-Fi setup.
+  for (int i = 0; i < 300; ++i) {
+    TEST_ASSERT_EQUAL(static_cast<int>(SetupAccess::WifiOnly),
+                      static_cast<int>(countStart(n, StartKind::PowerOn, true)));
+  }
+  // Mixed with reset presses: still Wi-Fi only.
+  n = StartCounts();
+  countStart(n, StartKind::ResetButton, true);
+  countStart(n, StartKind::ResetButton, true);
+  TEST_ASSERT_EQUAL(static_cast<int>(SetupAccess::WifiOnly),
+                    static_cast<int>(countStart(n, StartKind::PowerOn, true)));
+  TEST_ASSERT_EQUAL(static_cast<int>(SetupAccess::WifiOnly),
+                    static_cast<int>(countStart(n, StartKind::ResetButton, true)));
+}
+
+void test_setup_gate_reset_presses_open_full_setup() {
+  StartCounts n;
+  TEST_ASSERT_EQUAL(static_cast<int>(SetupAccess::None),
+                    static_cast<int>(countStart(n, StartKind::ResetButton, true)));
+  TEST_ASSERT_EQUAL(static_cast<int>(SetupAccess::None),
+                    static_cast<int>(countStart(n, StartKind::ResetButton, true)));
+  TEST_ASSERT_EQUAL(static_cast<int>(SetupAccess::Full),
+                    static_cast<int>(countStart(n, StartKind::ResetButton, true)));
+
+  // A power-on breaks the run of presses.
+  n = StartCounts();
+  countStart(n, StartKind::ResetButton, true);
+  countStart(n, StartKind::ResetButton, true);
+  countStart(n, StartKind::PowerOn, true);
+  TEST_ASSERT_EQUAL(0, n.resets);
+  TEST_ASSERT_EQUAL(static_cast<int>(SetupAccess::WifiOnly),
+                    static_cast<int>(countStart(n, StartKind::ResetButton, true)));
+
+  // A crash or software restart clears everything and opens nothing.
+  n = StartCounts();
+  countStart(n, StartKind::ResetButton, true);
+  countStart(n, StartKind::ResetButton, true);
+  TEST_ASSERT_EQUAL(static_cast<int>(SetupAccess::None),
+                    static_cast<int>(countStart(n, StartKind::Other, true)));
+  TEST_ASSERT_EQUAL(0, n.starts);
+  TEST_ASSERT_EQUAL(0, n.resets);
+}
+
+void test_setup_gate_no_settings_is_full_setup() {
+  StartCounts n;
+  TEST_ASSERT_EQUAL(static_cast<int>(SetupAccess::Full),
+                    static_cast<int>(countStart(n, StartKind::PowerOn, false)));
+  TEST_ASSERT_EQUAL(static_cast<int>(SetupAccess::Full),
+                    static_cast<int>(countStart(n, StartKind::Other, false)));
+}
+
+// ---- config revision -------------------------------------------------------
+
+void test_config_rev_fetches_on_change_only() {
+  TEST_ASSERT_TRUE(validConfigRev("0123456789abcdef"));
+  TEST_ASSERT_TRUE(validConfigRev("0123456789ABCDEF"));
+  TEST_ASSERT_FALSE(validConfigRev(nullptr));
+  TEST_ASSERT_FALSE(validConfigRev(""));
+  TEST_ASSERT_FALSE(validConfigRev("0123456789abcde"));
+  TEST_ASSERT_FALSE(validConfigRev("0123456789abcdef0"));
+  TEST_ASSERT_FALSE(validConfigRev("0123456789abcdeg"));
+
+  ConfigRev rev;
+  TEST_ASSERT_TRUE(rev.onTime("00000000000000aa"));  // nothing fetched yet (after every start)
+  rev.onFetched("00000000000000aa");
+  TEST_ASSERT_FALSE(rev.onTime("00000000000000aa"));
+  TEST_ASSERT_FALSE(rev.onTime("00000000000000aa"));
+  TEST_ASSERT_TRUE(rev.onTime("00000000000000bb"));  // changed in the portal
+  TEST_ASSERT_TRUE(rev.onTime("00000000000000bb"));  // still due until a fetch is answered
+  rev.onFetched("00000000000000bb");
+  TEST_ASSERT_FALSE(rev.onTime("00000000000000bb"));
+
+  // An older hub sends none: nothing is due on its account.
+  TEST_ASSERT_FALSE(rev.onTime(""));
+  TEST_ASSERT_FALSE(rev.onTime(nullptr));
+  TEST_ASSERT_FALSE(rev.onTime("not a revision!!"));
+}
+
+void test_config_rev_change_during_fetch() {
+  // The config changes after /v1/time said 1 and before the fetch: the
+  // fetch brings revision 2, and 2 is not fetched again.
+  ConfigRev rev;
+  TEST_ASSERT_TRUE(rev.onTime("1111111111111111"));
+  rev.onFetched("2222222222222222");
+  TEST_ASSERT_FALSE(rev.onTime("2222222222222222"));
+  TEST_ASSERT_TRUE(rev.onTime("3333333333333333"));
+}
+
+void test_config_rev_never_loops() {
+  // A config reply without a revision (an error such as 404 no ride yet, or
+  // an older hub): /v1/time's revision stands in, so the same error is not
+  // fetched every 20 s; a new revision (a ride assigned) is.
+  ConfigRev rev;
+  TEST_ASSERT_TRUE(rev.onTime("eeeeeeeeeeeeeeee"));
+  rev.onFetched("");
+  TEST_ASSERT_FALSE(rev.onTime("eeeeeeeeeeeeeeee"));
+  TEST_ASSERT_TRUE(rev.onTime("1234567890abcdef"));
+
+  // A hub whose two revisions never agree gets one fetch per change, not
+  // one per health check.
+  ConfigRev odd;
+  TEST_ASSERT_TRUE(odd.onTime("aaaaaaaaaaaaaaaa"));
+  odd.onFetched("bbbbbbbbbbbbbbbb");
+  TEST_ASSERT_FALSE(odd.onTime("aaaaaaaaaaaaaaaa"));
+  TEST_ASSERT_FALSE(odd.onTime("aaaaaaaaaaaaaaaa"));
+  TEST_ASSERT_TRUE(odd.onTime("cccccccccccccccc"));
+  odd.onFetched("dddddddddddddddd");
+  TEST_ASSERT_FALSE(odd.onTime("cccccccccccccccc"));
+}
+
+// ---- setup network password -----------------------------------------------
+
+void test_setup_password() {
+  uint32_t random[kSetupPassLen];
+  for (size_t i = 0; i < kSetupPassLen; ++i) random[i] = 0x9E3779B9u * static_cast<uint32_t>(i + 1);
+  char pass[kSetupPassLen + 1];
+  memset(pass, 'x', sizeof(pass));
+  makeSetupPassword(pass, random);
+  TEST_ASSERT_EQUAL_UINT(kSetupPassLen, strlen(pass));
+  for (size_t i = 0; i < kSetupPassLen; ++i) {
+    TEST_ASSERT_NOT_NULL(strchr(kSetupPassAlphabet, pass[i]));
+  }
+
+  // Every character of the alphabet can come out, and nothing else.
+  for (size_t i = 0; i < kSetupPassLen; ++i) random[i] = static_cast<uint32_t>(i);
+  makeSetupPassword(pass, random);
+  TEST_ASSERT_EQUAL_STRING("23456789ABCDE", pass);
+  for (size_t i = 0; i < kSetupPassLen; ++i) random[i] = static_cast<uint32_t>(kSetupPassAlphabetLen - 1 + i * kSetupPassAlphabetLen);
+  makeSetupPassword(pass, random);
+  TEST_ASSERT_EQUAL_STRING("ZZZZZZZZZZZZZ", pass);
+  TEST_ASSERT_NULL(strpbrk(kSetupPassAlphabet, "01IOMW"));
+
+  // At least 60 bits: alphabet^length >= 2^60.
+  TEST_ASSERT_EQUAL_UINT(30, kSetupPassAlphabetLen);
+  uint64_t space = 1;
+  for (size_t i = 0; i < kSetupPassLen; ++i) space *= kSetupPassAlphabetLen;
+  TEST_ASSERT_TRUE(space >= (uint64_t{1} << 60));
 }
 
 int main(int, char**) {
@@ -566,11 +812,13 @@ int main(int, char**) {
   RUN_TEST(test_tap_other_card_immediately_and_busy_reads_dropped);
   RUN_TEST(test_offline_decisions);
   RUN_TEST(test_offline_clock_behind_entry_counts_as_fresh);
+  RUN_TEST(test_offline_limit_from_config);
   RUN_TEST(test_txn_roundtrip_and_crc);
   RUN_TEST(test_card_and_meta_roundtrip);
   RUN_TEST(test_crc32_known_value);
   RUN_TEST(test_ride_config_validation);
   RUN_TEST(test_ride_config_roundtrip);
+  RUN_TEST(test_ride_config_v1_record_still_loads);
   RUN_TEST(test_pulse_sequence_two_pins);
   RUN_TEST(test_pulse_stall_stretches_never_skips);
   RUN_TEST(test_pulse_stale_now_does_not_cut_first_pulse);
@@ -585,5 +833,12 @@ int main(int, char**) {
   RUN_TEST(test_money_formatting);
   RUN_TEST(test_settings_roundtrip_and_checks);
   RUN_TEST(test_setup_protocol);
+  RUN_TEST(test_setup_gate_power_cycles_open_wifi_only);
+  RUN_TEST(test_setup_gate_reset_presses_open_full_setup);
+  RUN_TEST(test_setup_gate_no_settings_is_full_setup);
+  RUN_TEST(test_config_rev_fetches_on_change_only);
+  RUN_TEST(test_config_rev_change_during_fetch);
+  RUN_TEST(test_config_rev_never_loops);
+  RUN_TEST(test_setup_password);
   return UNITY_END();
 }

@@ -5,7 +5,7 @@
 namespace wp {
 
 namespace {
-constexpr uint8_t kVersion = 1;
+constexpr uint8_t kVersion = 2;
 constexpr uint16_t kMinPulseMs = 20;
 constexpr uint16_t kMaxPulseMs = 1000;
 constexpr uint16_t kMaxSettleMs = 10000;
@@ -45,6 +45,7 @@ bool validateRideConfig(const RideConfig& c, const char** why) {
   if (c.pulseMs < kMinPulseMs || c.pulseMs > kMaxPulseMs) return fail(why, "pulse_ms");
   if (c.settleMs > kMaxSettleMs) return fail(why, "settle_ms");
   if (c.pulses < 1 || c.pulses > kMaxPulses) return fail(why, "pulses");
+  if (c.offlinePlays > kMaxOfflinePlays) return fail(why, "offline_grace_plays");
   return true;
 }
 
@@ -62,12 +63,17 @@ size_t encodeRideConfig(const RideConfig& c, uint8_t* out, size_t cap) {
   w.u16(c.settleMs);
   w.u8(c.pulses);
   w.u16(c.redemptionInfo);
+  w.u8(c.offlinePlays);
   return w.finishWithCrc();
 }
 
 bool decodeRideConfig(const uint8_t* in, size_t len, RideConfig& out) {
   ByteReader r(in, len);
-  if (!r.ok() || r.u8() != kVersion) return false;
+  if (!r.ok()) return false;
+  const uint8_t version = r.u8();
+  bool knownSize = (version == kVersion && len == kRideConfigSize) ||
+                   (version == 1 && len == kRideConfigSizeV1);
+  if (!knownSize) return false;
   RideConfig c;
   c.itemId = r.u32();
   c.status = r.u8();
@@ -80,6 +86,7 @@ bool decodeRideConfig(const uint8_t* in, size_t len, RideConfig& out) {
   c.settleMs = r.u16();
   c.pulses = r.u8();
   c.redemptionInfo = r.u16();
+  if (version >= 2) c.offlinePlays = r.u8();  // version 1 keeps the default
   if (!r.ok() || !validateRideConfig(c, nullptr)) return false;
   out = c;
   return true;

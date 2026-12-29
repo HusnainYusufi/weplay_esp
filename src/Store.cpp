@@ -185,12 +185,22 @@ void Store::forgetRide() {
   }
 }
 
-uint8_t Store::bumpBootCount() {
-  uint8_t count = 0;
-  readExact(kBootsPath, &count, 1);
-  if (count < 255) ++count;
-  writeVerified(kBootsPath, &count, 1);
-  return count;
+wp::StartCounts Store::loadStartCounts() {
+  uint8_t b[2];
+  readExact(kBootsPath, b, sizeof(b));  // missing, or one byte from before 1.3.0: zeros
+  wp::StartCounts counts;
+  counts.starts = b[0];
+  counts.resets = b[1];
+  return counts;
+}
+
+void Store::saveStartCounts(const wp::StartCounts& counts) {
+  if (counts.starts == 0 && counts.resets == 0) {
+    clearBootCount();
+    return;
+  }
+  const uint8_t b[2] = {counts.starts, counts.resets};
+  writeVerified(kBootsPath, b, sizeof(b));
 }
 
 void Store::clearBootCount() {
@@ -199,7 +209,10 @@ void Store::clearBootCount() {
 
 bool Store::loadConfig(wp::RideConfig& out) {
   uint8_t buf[wp::kRideConfigSize];
-  return readExact(kConfigPath, buf, sizeof(buf)) && wp::decodeRideConfig(buf, sizeof(buf), out);
+  if (readExact(kConfigPath, buf, sizeof(buf))) return wp::decodeRideConfig(buf, sizeof(buf), out);
+  // Saved by firmware before 1.3.0: one byte shorter, still good.
+  return readExact(kConfigPath, buf, wp::kRideConfigSizeV1) &&
+         wp::decodeRideConfig(buf, wp::kRideConfigSizeV1, out);
 }
 
 bool Store::saveConfig(const wp::RideConfig& config) {

@@ -32,12 +32,15 @@ Requires PlatformIO (`pip install platformio`).
 ```sh
 pio run -e esp8266                 # release build (warnings are errors in src/)
 pio run -e esp8266-debug           # with the debug log (see below)
+pio run -e esp8266-fleet           # the image the cloud rolls out (signed: docs/FIRMWARE_SIGNING.md)
 pio test -e native                 # host unit tests for lib/core (needs g++)
 ```
 
+Release and fleet builds need the firmware signing public key in `keys/firmware-public.pem` and stop without it: the terminal installs only images signed with its private key over the air. A debug build without the key takes no update over the air at all. [docs/FIRMWARE_SIGNING.md](docs/FIRMWARE_SIGNING.md) has the steps for making the key pair and signing a release.
+
 On Windows without a host compiler, `pio pkg install -g -t platformio/toolchain-gccmingw32` provides one. Put `~/.platformio/packages/toolchain-gccmingw32/bin` on `PATH` before running `pio test`.
 
-Current numbers: 436 KB flash (42% of the sketch area) and 39.9 KB static RAM. There are 30 host tests and all pass.
+Current numbers (1.3.0, release build with a key): 473 KB flash (45% of the sketch area) and 40.6 KB static RAM. There are 39 host tests and all pass.
 
 ### Flashing
 
@@ -55,15 +58,20 @@ The Nextion display and the debug log share UART0, as in the original. `esp8266-
 One firmware image serves every terminal: nothing about the site or the terminal is compiled in. A terminal is set up from a phone, with nothing plugged into it.
 
 1. In the portal, register the terminal (Terminals, Register terminal). The portal shows a 16-digit **setup code**. It works once, for 24 hours; "Setup code" on the terminal's row makes a new one.
-2. Switch the terminal on. A terminal with no settings opens its own Wi-Fi network, `Weplay-Setup-XXXX`, and shows the name, a 10-character password and the address `192.168.4.1` on its screen. To set up a terminal again, switch its power off and on three times, each time within 10 s of it starting.
+2. Switch the terminal on. A terminal with no settings opens its own Wi-Fi network, `Weplay-Setup-XXXX`. Its screen shows three lines: the network name, the network's password (13 letters and digits) and the address `192.168.4.1`.
 3. On a phone, join that network. The setup page opens by itself (or go to `192.168.4.1`). Choose the site Wi-Fi, type its password and the setup code.
 4. The terminal joins the Wi-Fi, finds the site hub by UDP broadcast, and swaps the code for its identity and key ([docs/API.md](docs/API.md#setup)). It saves them in `/settings` and restarts.
 
-Leaving the code empty when a terminal is already set up keeps its identity and only changes the Wi-Fi; the hub must still prove itself with a reply signed for that identity. Setup gives up after 15 minutes when there are settings to go back to. The address comes from DHCP; if the hub moves, the terminal searches again after a few calls with no signed answer, and keeps a new address only when the hub's signed reply names it.
+A terminal that is already set up opens setup again in one of two ways. Each start must come within 10 s of the one before; waiting about 2 s between them is right.
 
-The OTA password is derived from the device key (the first 32 hex characters of HMAC-SHA256(key, "weplay-ota")), so nobody has to keep one per terminal.
+- **Wi-Fi only: switch the power off and on 3 times.** The page then changes only the Wi-Fi. There is no setup code field: the terminal keeps its identity and takes only a hub that proves, with a reply signed with that identity's key, that it knows the terminal. A stranger at the plug cannot pair it with a hub of their own.
+- **Full setup: open the case and press the reset button (RST) on the board 3 times.** The page then takes a setup code as well, which gives the terminal a new identity and key (for example after moving it to another ride or site, or after the hub was reinstalled). A new code always means full setup. A terminal that still has plays to send refuses a new identity until they are sent.
 
-Everything about the ride (name, price, pulse pins and timings, ticket mode) comes from the server. Fixed tunables (timeouts, tap timings, offline limits) are in [src/config.h](src/config.h).
+Setup gives up after 15 minutes when there are settings to go back to. The address comes from DHCP; if the hub moves, the terminal searches again after a few calls with no signed answer, and keeps a new address only when the hub's signed reply names it.
+
+Updates over the air need two things: the OTA password, derived from the device key (the first 32 hex characters of HMAC-SHA256(key, "weplay-ota")), so nobody has to keep one per terminal; and an image signed with Tritech's firmware key ([docs/FIRMWARE_SIGNING.md](docs/FIRMWARE_SIGNING.md)). Send `firmware.bin.signed`; the plain `firmware.bin` is refused.
+
+Everything about the ride (name, price, pulse pins and timings, ticket mode, offline plays per card) comes from the server. A change in the portal reaches the terminal within about 20 s on a hub that sends `config_rev`, otherwise within 30 minutes. Fixed tunables (timeouts, tap timings, the 24 h offline age) are in [src/config.h](src/config.h).
 
 ## Architecture
 
@@ -108,9 +116,9 @@ On boot, every `Pending` record becomes `Cancelled` (a void), because power was 
 ### Offline play
 
 When the server can't be reached, a card plays only if all of these hold:
-- the server approved this card here within the last 24 h, and marked it `offline_eligible`;
+- the server approved this card here within the last 24 h, and marked it `offline_eligible`, and no later reply said otherwise;
 - its last known balance, less offline plays not yet accepted by the server, covers the price;
-- it has played offline fewer than 3 times since that approval;
+- it has played offline fewer times since that approval than the owner's limit (`offline_grace_plays` in the ride config, 0 to 10; 0 turns offline play off; 3 when the hub does not send it);
 - the terminal has a clock, and the ride's status is "selling".
 
 Anything else shows "Network Issue / Contact / Admin", or the low-balance screens.
@@ -152,5 +160,6 @@ These could not be verified without the hardware. Check each one on a spare boar
 5. **Display.** Walk every screen (codes 1 to 9, offline, Tap Again, redemption). Check that the RSSI fields accept the plain dBm number (for example `-67`), as the original sent it.
 6. **Power cut.** Pull power during "Please Wait!" and again during pulses. After restart, the backend should show exactly one settled outcome per tap.
 7. **Outage.** Take the server down, play known and unknown cards, bring it back, and confirm the queue drains and balances reconcile.
-8. **OTA.** Update over the air with the derived password (see [Setting up a terminal](#setting-up-a-terminal)).
-9. **Wireless setup.** From a phone: set up a new terminal, a terminal again (three power cycles), a Wi-Fi change with no code, and a wrong code.
+8. **OTA.** Update over the air with the derived password and `firmware.bin.signed`; then check that an unsigned `firmware.bin`, and one signed with another key, are refused and the terminal keeps running.
+9. **Wireless setup.** From a phone: set up a new terminal, a Wi-Fi change (three power cycles: no code field), full setup with a new code (three reset-button presses), and a wrong code. Check that the 13-character password fits the setup screen's second line.
+10. **Reset reasons.** With the debug build, read the logged start reason for a power cycle, a reset-button press, and a quick dip of the supply voltage (a brownout) through the outside plug. Only the button may count as a reset-button press; if a dip does too, full setup is reachable from outside the case.

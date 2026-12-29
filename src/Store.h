@@ -4,6 +4,7 @@
 #include "Records.h"
 #include "RideConfig.h"
 #include "Settings.h"
+#include "SetupGate.h"
 
 // Everything kept on flash (LittleFS), with the layout chosen for how
 // LittleFS behaves on this chip: a file write is atomic once the file is
@@ -12,7 +13,7 @@
 // file, and each change rewrites one small file:
 //
 //   /settings       Wi-Fi, identity, key and hub address (wireless setup)
-//   /boots          quick power-on count, for entering setup by hand
+//   /boots          quick starts and reset presses in a row, for setup (SetupGate.h)
 //   /config         ride config
 //   /meta           clock estimate
 //   /j/<group>      journal: 16 TxnRecord slots, slot = seq % 16
@@ -30,9 +31,10 @@ class Store {
   // cache) when it takes on another identity. The journal is kept.
   void forgetRide();
 
-  // Counts starts that may be someone switching the power on and off; the
-  // count is cleared once the terminal has run normally for a while.
-  uint8_t bumpBootCount();
+  // Starts that may be someone asking for setup (SetupGate.h). Cleared once
+  // the terminal has run normally for a while; saving zero counts clears.
+  wp::StartCounts loadStartCounts();
+  void saveStartCounts(const wp::StartCounts& counts);
   void clearBootCount();
 
   bool loadConfig(wp::RideConfig& out);

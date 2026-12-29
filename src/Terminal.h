@@ -4,6 +4,7 @@
 #include "Api.h"
 #include "CardReader.h"
 #include "Clock.h"
+#include "ConfigRev.h"
 #include "Hmi.h"
 #include "Net.h"
 #include "Peripherals.h"
@@ -102,6 +103,7 @@ class Terminal {
   uint32_t lastContactMs_ = 0;
   uint32_t lastConfigMs_ = 0;
   bool configDue_ = true;  // fetch as soon as the server answers
+  wp::ConfigRev configRev_;
   uint32_t lastPersistMs_ = 0;
   uint32_t lastRedemptionPollMs_ = 0;
   uint32_t lastReadyMs_ = 0;

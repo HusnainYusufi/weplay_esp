@@ -49,6 +49,20 @@ constexpr size_t kSetupCodeDigits = 16;
 constexpr char kSetupKdfSalt[] = "weplay-setup-v1";
 constexpr uint32_t kSetupKdfIterations = 10000;
 
+// The setup network's password, which the display shows (src/SetupMode.cpp):
+// kSetupPassLen characters from the kSetupPassAlphabetLen in
+// kSetupPassAlphabet, which leaves out those easily mistaken for others
+// (0 O, 1 I) and the wide M and W. 13 of 30 is 63.8 bits, and the password
+// alone, with no label, fits the display line that "Pass " and 10
+// characters filled (firmware 1.2.1).
+constexpr size_t kSetupPassLen = 13;
+constexpr char kSetupPassAlphabet[] = "23456789ABCDEFGHJKLNPQRSTUVXYZ";
+constexpr size_t kSetupPassAlphabetLen = sizeof(kSetupPassAlphabet) - 1;
+
+// random: one word from the hardware random number generator per character.
+// (2^32 is not a multiple of 30; the bias that leaves is under 10^-8.)
+void makeSetupPassword(char out[kSetupPassLen + 1], const uint32_t random[kSetupPassLen]);
+
 // Parses a hub's discovery answer. False for anything else.
 bool parseHubAnnouncement(const char* msg, size_t len, uint16_t& port);
 
@@ -61,6 +75,10 @@ bool parseHubAddress(const char* text, uint8_t ip[4], uint16_t& port);
 // Keeps the digits of a typed code ("1234 5678-9012 3456"). False unless
 // there are exactly 16 digits and nothing but digits, spaces and dashes.
 bool normalizeSetupCode(char out[kSetupCodeDigits + 1], const char* typed);
+
+// Room for the longest of the three texts below, NUL included: the reply's,
+// with 64-digit keys and box and a 64-character device id (validDeviceId).
+constexpr size_t kSetupTextCap = sizeof("SETUP1-REPLY\n") + 4 * 64 + 3;
 
 // "SETUP1\n<T hex>"
 size_t setupRequestToSign(char* out, size_t cap, const char* tapperPubHex);
